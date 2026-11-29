@@ -3917,3 +3917,69 @@ _TB375FC_DIAG_PAYLOAD_CONFIG = "//device/tb375fc:tb375fc_diag_payload.config"
         ),
     ]
 ]
+
+# Stage A proves early kernel execution only. Never merge vendor/GKI fragments:
+# with MODULES off they can turn module selections into built-in drivers.
+kernel_build(
+    name = "kernel_aarch64_tb375fc_p1_diag_pid1",
+    srcs = [":common_kernel_sources", "//device/tb375fc:diag_generated/tb375fc_diag_pid1.cpio"],
+    outs = ["Image", "Image.lz4", "System.map", "vmlinux"],
+    arch = "arm64",
+    check_defconfig = "disabled",
+    defconfig = "//device/tb375fc:tb375fc_diag_pid1.config",
+    make_goals = ["Image", "Image.lz4"],
+    makefile = ":Makefile",
+    trim_nonlisted_kmi = False,
+)
+
+# Stage B: same isolated kernel for seed, final and QEMU-only malformed-ELF control.
+[
+    kernel_build(
+        name = "kernel_aarch64_tb375fc_p1_diag_module" + suffix,
+        srcs = [":common_kernel_sources"] + payload,
+        outs = ["Image", "Image.lz4", "System.map", "vmlinux", "Module.symvers"],
+        module_outs = ["drivers/input/misc/uinput.ko"],
+        arch = "arm64",
+        check_defconfig = "disabled",
+        defconfig = "//device/tb375fc:tb375fc_diag_module.config",
+        post_defconfig_fragments = fragments,
+        make_goals = ["Image", "Image.lz4", "modules"],
+        makefile = ":Makefile",
+        trim_nonlisted_kmi = False,
+    )
+    for suffix, payload, fragments in [
+        ("_seed", [], []),
+        ("", ["//device/tb375fc:diag_generated/tb375fc_diag_module.cpio"],
+         ["//device/tb375fc:tb375fc_diag_module_payload.config"]),
+        ("_negative", ["//device/tb375fc:diag_generated/tb375fc_diag_module_negative.cpio"],
+         ["//device/tb375fc:tb375fc_diag_module_negative.config"]),
+    ]
+]
+
+# Stage C: no in-tree modules. A single external provider is built against the
+# seed; the final config and symbol ABI are checked before booting each QEMU arm.
+[
+    kernel_build(
+        name = "kernel_aarch64_tb375fc_p1_diag_vendor" + suffix,
+        srcs = [":common_kernel_sources"] + payload,
+        outs = ["Image", "System.map", "vmlinux", "Module.symvers"],
+        arch = "arm64",
+        check_defconfig = "disabled",
+        defconfig = "//device/tb375fc:tb375fc_diag_vendor.config",
+        ddk_module_headers = [":all_headers_aarch64"],
+        post_defconfig_fragments = fragments,
+        make_goals = ["Image", "modules"],
+        makefile = ":Makefile",
+        trim_nonlisted_kmi = False,
+        visibility = ["//visibility:public"],
+    )
+    for suffix, payload, fragments in [
+        ("_seed", [], []),
+        ("", ["//device/tb375fc:diag_generated/tb375fc_diag_vendor.cpio"],
+         ["//device/tb375fc:tb375fc_diag_vendor_payload.config"]),
+        ("_negative", ["//device/tb375fc:diag_generated/tb375fc_diag_vendor_negative.cpio"],
+         ["//device/tb375fc:tb375fc_diag_vendor_negative.config"]),
+        ("_assert", ["//device/tb375fc:diag_generated/tb375fc_diag_vendor_assert.cpio"],
+         ["//device/tb375fc:tb375fc_diag_vendor_assert.config"]),
+    ]
+]

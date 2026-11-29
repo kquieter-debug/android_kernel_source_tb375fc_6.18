@@ -162,7 +162,11 @@ static size_t initargs_offs;
 #endif
 
 static char *execute_command;
+#ifdef CONFIG_TB375FC_DIAG_VENDOR_LATCH
+#define TB375FC_DIAG_INIT TB375FC_DIAG_VENDOR_INIT
+#else
 #define TB375FC_DIAG_INIT "/tb375fc-diag-init"
+#endif
 static char *ramdisk_execute_command = IS_ENABLED(CONFIG_TB375FC_DIAGNOSTIC_INITRAMFS) ?
 	TB375FC_DIAG_INIT : "/init";
 
@@ -1738,6 +1742,21 @@ static noinline void __init kernel_init_freeable(void)
 		ramdisk_command_access = init_eaccess(TB375FC_DIAG_INIT);
 		if (ramdisk_command_access)
 			panic("TB375FC diagnostic init unavailable: %d", ramdisk_command_access);
+#ifdef CONFIG_TB375FC_DIAG_PID1_LATCH
+		ramdisk_command_access = tb375fc_diag_pin_pid1(TB375FC_DIAG_INIT);
+		if (ramdisk_command_access)
+			panic("TB375FC stage A init pin failed: %d", ramdisk_command_access);
+#endif
+#ifdef CONFIG_TB375FC_DIAG_MODULE_LATCH
+		ramdisk_command_access = tb375fc_diag_pin_module(TB375FC_DIAG_INIT);
+		if (ramdisk_command_access)
+			panic("TB375FC stage B path pin failed: %d", ramdisk_command_access);
+#endif
+#ifdef CONFIG_TB375FC_DIAG_VENDOR_LATCH
+		ramdisk_command_access = tb375fc_diag_pin_vendor();
+		if (ramdisk_command_access)
+			panic("TB375FC stage C path pin failed: %d", ramdisk_command_access);
+#endif
 #ifdef CONFIG_TB375FC_DIAG_FIRST_USB_LATCH
 		ramdisk_command_access = tb375fc_diag_pin_first_usb(TB375FC_DIAG_INIT);
 		if (ramdisk_command_access)

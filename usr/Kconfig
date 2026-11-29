@@ -40,6 +40,23 @@ config TB375FC_DIAGNOSTIC_INITRAMFS
 	  Never mount a fallback root or execute a different init on failure.
 	  This is for a dedicated offline diagnostic build, not Android boot.
 
+config TB375FC_DIAG_PID1_LATCH
+	bool "Stop when the embedded TB375FC stage A init calls getpid"
+	depends on TB375FC_DIAGNOSTIC_INITRAMFS && !MODULES && !BLOCK
+	depends on !RANDOMIZE_BASE && CMDLINE_FORCE
+	help
+	  Stop at a dedicated EL1 instruction after the verified diagnostic
+	  executable starts. This is a watchdog evidence arm, not Android boot.
+
+config TB375FC_DIAG_MODULE_LATCH
+	bool "Stop after the embedded TB375FC stage B module test"
+	depends on TB375FC_DIAGNOSTIC_INITRAMFS && MODULES && !BLOCK
+	depends on !RANDOMIZE_BASE && CMDLINE_FORCE
+	help
+	  Allow only the pinned embedded PID 1 to publish the result of
+	  its single-module load and registration test at a watchdog marker.
+	  Do not enable this in a normal kernel.
+
 config TB375FC_DIAG_FIRST_USB_LATCH
 	bool "Stop at the first TB375FC diagnostic USB dependency request"
 	depends on TB375FC_DIAGNOSTIC_INITRAMFS && MODULES && !RANDOMIZE_BASE
@@ -47,6 +64,18 @@ config TB375FC_DIAG_FIRST_USB_LATCH
 	  Deliberately stop a dedicated diagnostic image in EL1 before it
 	  loads its first USB dependency. Keep this off for normal boot and
 	  for the ordinary USB log image. This expects watchdog recovery.
+
+config TB375FC_DIAG_VENDOR_LATCH
+	bool "Stop after the embedded TB375FC stage C vendor module test"
+	depends on TB375FC_DIAGNOSTIC_INITRAMFS && MODULES && !BLOCK
+	depends on !RANDOMIZE_BASE && CMDLINE_FORCE && PRINTK
+	depends on !TB375FC_DIAG_PID1_LATCH && !TB375FC_DIAG_MODULE_LATCH
+	depends on !TB375FC_DIAG_FIRST_USB_LATCH
+	help
+	  Run only /tb375fc-diag-vendor-init and allow that embedded PID 1
+	  to report the result of its single /extdev_io_class.ko load test.
+	  Print the result and stop at a stage-specific EL1 watchdog marker.
+	  Enable this only for the dedicated offline stage C diagnostic image.
 
 config INITRAMFS_ROOT_UID
 	int "User ID to map to 0 (user root)"

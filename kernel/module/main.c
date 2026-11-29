@@ -61,7 +61,8 @@
 #include <linux/debugfs.h>
 #include <linux/execmem.h>
 #include <uapi/linux/module.h>
-#ifdef CONFIG_TB375FC_DIAG_FIRST_USB_LATCH
+#if defined(CONFIG_TB375FC_DIAG_FIRST_USB_LATCH) || defined(CONFIG_TB375FC_DIAG_MODULE_LATCH) || \
+    defined(CONFIG_TB375FC_DIAG_VENDOR_LATCH)
 #include <linux/file.h>
 #include <linux/namei.h>
 #include <linux/pid_namespace.h>
@@ -3622,6 +3623,9 @@ SYSCALL_DEFINE3(init_module, void __user *, umod,
 	if (err)
 		return err;
 
+	if (IS_ENABLED(CONFIG_TB375FC_DIAG_VENDOR_LATCH))
+		return -EPERM;
+
 	pr_debug("init_module: umod=%p, len=%lu, uargs=%p\n",
 	       umod, len, uargs);
 
@@ -3815,6 +3819,178 @@ static void tb375fc_diag_check_first_usb(struct file *file, int flags)
 }
 #endif
 
+#ifdef CONFIG_TB375FC_DIAG_MODULE_LATCH
+static struct path tb375fc_diag_b_init __ro_after_init;
+static struct path tb375fc_diag_b_module __ro_after_init;
+/* Only global PID 1 can access these once userspace starts. */
+static bool tb375fc_diag_b_attempted;
+static bool tb375fc_diag_b_reported;
+static int tb375fc_diag_b_ret;
+
+void __noreturn tb375fc_module_latch(unsigned long stage, long detail);
+
+int __init tb375fc_diag_pin_module(const char *init_path)
+{
+	const unsigned int lookup = LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV;
+	int ret;
+
+	ret = kern_path(init_path, lookup, &tb375fc_diag_b_init);
+	if (ret)
+		return ret;
+	ret = kern_path("/uinput.ko", lookup, &tb375fc_diag_b_module);
+	if (ret)
+		goto put_init;
+	if (d_is_reg(tb375fc_diag_b_init.dentry) &&
+	    d_is_reg(tb375fc_diag_b_module.dentry))
+		return 0;
+	path_put(&tb375fc_diag_b_module);
+	ret = -EINVAL;
+put_init:
+	path_put(&tb375fc_diag_b_init);
+	return ret;
+}
+
+static bool tb375fc_diag_b_is_init(void)
+{
+	struct file *exe;
+	bool matches;
+
+	if (system_state != SYSTEM_RUNNING || !is_global_init(current) ||
+	    !task_is_in_init_pid_ns(current))
+		return false;
+	exe = get_task_exe_file(current);
+	if (!exe)
+		return false;
+	matches = path_equal(&exe->f_path, &tb375fc_diag_b_init);
+	fput(exe);
+	return matches;
+}
+
+long tb375fc_diag_module_result(unsigned long stage, unsigned long value)
+{
+	struct module *mod;
+	bool live;
+
+	if (!tb375fc_diag_b_is_init() || tb375fc_diag_b_reported)
+		return -EPERM;
+
+	mutex_lock(&module_mutex);
+	mod = find_module("uinput");
+	live = mod && READ_ONCE(mod->state) == MODULE_STATE_LIVE;
+	mutex_unlock(&module_mutex);
+
+	/* PID 1 reports the real syscall return, then opens and queries uinput. */
+	switch (stage) {
+	case 0:
+		if (!tb375fc_diag_b_attempted || tb375fc_diag_b_ret || !live || value != 5)
+			return -EINVAL;
+		break;
+	case 1:
+		if (live || (long)value >= 0 || (long)value < -MAX_ERRNO ||
+		    (tb375fc_diag_b_attempted && (long)value != tb375fc_diag_b_ret))
+			return -EINVAL;
+		break;
+	case 2:
+		if (!tb375fc_diag_b_attempted || tb375fc_diag_b_ret)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+	tb375fc_diag_b_reported = true;
+	pr_notice("TB375FC stage B: attempted=%d finit_ret=%d live=%d stage=%lu detail=%ld\n",
+		  tb375fc_diag_b_attempted, tb375fc_diag_b_ret, live, stage, (long)value);
+	tb375fc_module_latch(stage, (long)value);
+}
+#endif
+
+#ifdef CONFIG_TB375FC_DIAG_VENDOR_LATCH
+static struct path tb375fc_diag_c_init __ro_after_init;
+static struct path tb375fc_diag_c_module __ro_after_init;
+/* The only reader and writer after early init is the pinned global PID 1. */
+static bool tb375fc_diag_c_attempted;
+static bool tb375fc_diag_c_reported;
+static int tb375fc_diag_c_ret;
+
+void __noreturn tb375fc_vendor_latch(unsigned long stage, long detail);
+
+int __init tb375fc_diag_pin_vendor(void)
+{
+	const unsigned int lookup = LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV;
+	int ret;
+
+	ret = kern_path(TB375FC_DIAG_VENDOR_INIT, lookup, &tb375fc_diag_c_init);
+	if (ret)
+		return ret;
+	ret = kern_path("/extdev_io_class.ko", lookup, &tb375fc_diag_c_module);
+	if (ret)
+		goto put_init;
+	if (d_is_reg(tb375fc_diag_c_init.dentry) && d_is_reg(tb375fc_diag_c_module.dentry))
+		return 0;
+	path_put(&tb375fc_diag_c_module);
+	ret = -EINVAL;
+put_init:
+	path_put(&tb375fc_diag_c_init);
+	return ret;
+}
+
+static bool tb375fc_diag_c_is_init(void)
+{
+	struct file *exe;
+	bool matches;
+
+	if (system_state != SYSTEM_RUNNING || !is_global_init(current) ||
+	    !task_is_in_init_pid_ns(current))
+		return false;
+	exe = get_task_exe_file(current);
+	if (!exe)
+		return false;
+	matches = path_equal(&exe->f_path, &tb375fc_diag_c_init);
+	fput(exe);
+	return matches;
+}
+
+long tb375fc_diag_vendor_result(unsigned long stage, long detail)
+{
+	struct module *mod;
+	bool live;
+
+	if (!tb375fc_diag_c_is_init() || tb375fc_diag_c_reported)
+		return -EPERM;
+
+	mutex_lock(&module_mutex);
+	mod = find_module("extdev_io_class");
+	live = mod && READ_ONCE(mod->state) == MODULE_STATE_LIVE;
+	mutex_unlock(&module_mutex);
+
+	switch (stage) {
+	case 0:
+		if (!tb375fc_diag_c_attempted || tb375fc_diag_c_ret || !live || detail)
+			return -EINVAL;
+		break;
+	case 1:
+		if (!tb375fc_diag_c_attempted || live || detail >= 0 || detail < -MAX_ERRNO ||
+		    detail != tb375fc_diag_c_ret)
+			return -EINVAL;
+		break;
+	case 2:
+		if (!tb375fc_diag_c_attempted || tb375fc_diag_c_ret || !live || !detail)
+			return -EINVAL;
+		break;
+	case 3:
+		if (tb375fc_diag_c_attempted || live || !detail)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+	tb375fc_diag_c_reported = true;
+	pr_notice("TB375FC stage C: attempted=%d finit_ret=%d live=%d stage=%lu detail=%ld\n",
+		  tb375fc_diag_c_attempted, tb375fc_diag_c_ret, live, stage, detail);
+	tb375fc_vendor_latch(stage, detail);
+}
+#endif
+
 SYSCALL_DEFINE3(finit_module, int, fd, const char __user *, uargs, int, flags)
 {
 	int err = may_init_module();
@@ -3834,7 +4010,32 @@ SYSCALL_DEFINE3(finit_module, int, fd, const char __user *, uargs, int, flags)
 #ifdef CONFIG_TB375FC_DIAG_FIRST_USB_LATCH
 	tb375fc_diag_check_first_usb(fd_file(f), flags);
 #endif
+#ifdef CONFIG_TB375FC_DIAG_MODULE_LATCH
+	if (!flags && (fd_file(f)->f_mode & FMODE_READ) &&
+	    path_equal(&fd_file(f)->f_path, &tb375fc_diag_b_module) &&
+	    tb375fc_diag_b_is_init()) {
+		if (tb375fc_diag_b_attempted)
+			return -EALREADY;
+		err = idempotent_init_module(fd_file(f), uargs, flags);
+		tb375fc_diag_b_ret = err;
+		tb375fc_diag_b_attempted = true;
+		return err;
+	}
+#endif
+#ifdef CONFIG_TB375FC_DIAG_VENDOR_LATCH
+	if (flags || !(fd_file(f)->f_mode & FMODE_READ) ||
+	    !path_equal(&fd_file(f)->f_path, &tb375fc_diag_c_module) ||
+	    !tb375fc_diag_c_is_init())
+		return -EPERM;
+	if (tb375fc_diag_c_attempted)
+		return -EALREADY;
+	err = idempotent_init_module(fd_file(f), uargs, flags);
+	tb375fc_diag_c_ret = err;
+	tb375fc_diag_c_attempted = true;
+	return err;
+#else
 	return idempotent_init_module(fd_file(f), uargs, flags);
+#endif
 }
 
 /* Keep in sync with MODULE_FLAGS_BUF_SIZE !!! */

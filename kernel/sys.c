@@ -69,6 +69,11 @@
 #include <linux/nospec.h>
 
 #include <linux/kmsg_dump.h>
+#ifdef CONFIG_TB375FC_DIAG_PID1_LATCH
+#include <linux/namei.h>
+#include <linux/pid_namespace.h>
+#endif
+#include <linux/tb375fc_diag.h>
 /* Move somewhere else to avoid recompiling? */
 #include <generated/utsrelease.h>
 
@@ -1001,6 +1006,46 @@ SYSCALL_DEFINE1(setfsgid, gid_t, gid)
 }
 #endif /* CONFIG_MULTIUSER */
 
+#ifdef CONFIG_TB375FC_DIAG_PID1_LATCH
+static struct path tb375fc_diag_pid1_file __ro_after_init;
+static atomic_t tb375fc_diag_pid1_seen = ATOMIC_INIT(0);
+
+void __noreturn tb375fc_pid1_latch(void);
+
+int __init tb375fc_diag_pin_pid1(const char *init_path)
+{
+	int ret;
+
+	ret = kern_path(init_path, LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV,
+			&tb375fc_diag_pid1_file);
+	if (ret)
+		return ret;
+	if (!d_is_reg(tb375fc_diag_pid1_file.dentry)) {
+		path_put(&tb375fc_diag_pid1_file);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static void tb375fc_diag_check_pid1(void)
+{
+	struct file *exe;
+	bool matches;
+
+	if (system_state != SYSTEM_RUNNING || !is_global_init(current) ||
+	    !task_is_in_init_pid_ns(current))
+		return;
+
+	exe = get_task_exe_file(current);
+	if (!exe)
+		return;
+	matches = path_equal(&exe->f_path, &tb375fc_diag_pid1_file);
+	fput(exe);
+	if (matches && !atomic_cmpxchg(&tb375fc_diag_pid1_seen, 0, 1))
+		tb375fc_pid1_latch();
+}
+#endif
+
 /**
  * sys_getpid - return the thread group id of the current process
  *
@@ -1012,6 +1057,9 @@ SYSCALL_DEFINE1(setfsgid, gid_t, gid)
  */
 SYSCALL_DEFINE0(getpid)
 {
+#ifdef CONFIG_TB375FC_DIAG_PID1_LATCH
+	tb375fc_diag_check_pid1();
+#endif
 	return task_tgid_vnr(current);
 }
 
@@ -2542,6 +2590,18 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 
 	error = 0;
 	switch (option) {
+#ifdef CONFIG_TB375FC_DIAG_MODULE_LATCH
+	case TB375FC_DIAG_MODULE_RESULT:
+		if (arg4 || arg5)
+			return -EINVAL;
+		return tb375fc_diag_module_result(arg2, arg3);
+#endif
+#ifdef CONFIG_TB375FC_DIAG_VENDOR_LATCH
+	case TB375FC_DIAG_VENDOR_RESULT:
+		if (arg4 || arg5)
+			return -EINVAL;
+		return tb375fc_diag_vendor_result(arg2, (long)arg3);
+#endif
 	case PR_SET_PDEATHSIG:
 		if (!valid_signal(arg2)) {
 			error = -EINVAL;

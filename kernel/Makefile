@@ -12,6 +12,9 @@ obj-y     = fork.o exec_domain.o panic.o \
 	    notifier.o ksysfs.o cred.o reboot.o \
 	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o
 
+obj-$(CONFIG_TB375FC_DIAG_PID1_LATCH) += tb375fc_pid1_latch.o
+obj-$(CONFIG_TB375FC_DIAG_MODULE_LATCH) += tb375fc_module_latch.o
+obj-$(CONFIG_TB375FC_DIAG_VENDOR_LATCH) += tb375fc_vendor_latch.o
 obj-$(CONFIG_MULTIUSER) += groups.o
 obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 
