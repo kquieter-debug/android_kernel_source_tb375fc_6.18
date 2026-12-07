@@ -99,6 +99,7 @@ extern void secondary_entry(void);
 extern void arch_send_call_function_single_ipi(int cpu);
 extern void arch_send_call_function_ipi_mask(const struct cpumask *mask);
 extern int nr_ipi_get(void);
+extern int arm64_irq_to_ipi_type(unsigned int irq);
 
 #ifdef CONFIG_ARM64_ACPI_PARKING_PROTOCOL
 extern void arch_send_wakeup_ipi(unsigned int cpu);

@@ -1337,3 +1337,20 @@ int nr_ipi_get(void)
 }
 EXPORT_SYMBOL_GPL(nr_ipi_get);
 
+int arm64_irq_to_ipi_type(unsigned int irq)
+{
+	struct irq_desc *desc = irq_to_desc(irq);
+	int cpu, i;
+
+	if (!desc)
+		return -1;
+
+	for_each_possible_cpu(cpu)
+		for (i = 0; i < nr_ipi; i++)
+			if (get_ipi_desc(cpu, i) == desc)
+				return i;
+
+	return -1;
+}
+EXPORT_SYMBOL_GPL(arm64_irq_to_ipi_type);
+
