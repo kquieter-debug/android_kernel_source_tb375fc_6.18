@@ -791,6 +791,42 @@ static void deferred_irq_workfn(struct irq_work *irq_work)
 }
 
 /**
+ * scx_defer_migration_pick - preserve deferred dispatch after a migration pick
+ * @rq: locked current runqueue, with interrupts disabled
+ *
+ * A stopper selection doesn't reach the normal balance-callback execution
+ * point. Hand SCX's actual deferred payload to its existing hard IRQ work, which
+ * runs after the stopper's retained tasks and references have been cleaned up.
+ * Only unlink SCX's node; unrelated callbacks, including balance_push, retain
+ * their order and contents. This doesn't execute callbacks under a task pi lock.
+ */
+void scx_defer_migration_pick(struct rq *rq)
+{
+	struct balance_callback **link = &rq->balance_callback;
+	struct balance_callback *head;
+	bool defer = (rq->scx.flags & SCX_RQ_BAL_CB_PENDING) ||
+		     !list_empty(&rq->scx.ddsp_deferred_locals);
+
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_irqs_disabled();
+	WARN_ON_ONCE(rq != this_rq());
+
+	while ((head = *link)) {
+		if (head == &rq->scx.deferred_bal_cb) {
+			*link = head->next;
+			head->next = NULL;
+			defer = true;
+		} else {
+			link = &head->next;
+		}
+	}
+
+	if (defer)
+		irq_work_queue(&rq->scx.deferred_irq_work);
+	rq->scx.flags &= ~SCX_RQ_BAL_CB_PENDING;
+}
+
+/**
  * schedule_deferred - Schedule execution of deferred actions on an rq
  * @rq: target rq
  *

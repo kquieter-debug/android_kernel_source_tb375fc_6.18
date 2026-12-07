@@ -7044,6 +7044,107 @@ bool cfs_task_bw_constrained(struct task_struct *p)
 #endif
 #endif /* !CONFIG_CFS_BANDWIDTH */
 
+static bool ux_hierarchy_eligible(struct rq *rq, struct sched_entity *se, u64 now)
+{
+	for_each_sched_entity(se) {
+		struct cfs_rq *cfs_rq = cfs_rq_of(se);
+		struct sched_entity *curr = cfs_rq->curr;
+
+		if (rq_of(cfs_rq) != rq || !se->on_rq || se->sched_delayed)
+			return false;
+
+		if (throttled_hierarchy(cfs_rq) || cfs_rq_throttled(cfs_rq))
+			return false;
+#ifdef CONFIG_CFS_BANDWIDTH
+		/* Do not allocate quota or trigger throttling from this predicate. */
+		if (cfs_bandwidth_used() && cfs_rq->runtime_enabled &&
+		    cfs_rq->runtime_remaining <= 0)
+			return false;
+#endif
+		/* Eligibility must include all current service, without updating it. */
+		if (curr && curr->on_rq && curr->exec_start != now)
+			return false;
+
+		if (!entity_eligible(cfs_rq, se))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * A conservative, read-only legality predicate for a UX replacement. Callers
+ * hold rq with IRQs disabled and keep both queued tasks alive. The actual
+ * picker still owns accounting, quota allocation, set_next and proxy lookup.
+ * In particular, a blocked proxy donor is not rejected just for being blocked.
+ *
+ * This does not order UX tasks. Cross-group ordering must first align the two
+ * entities at their shared cfs_rq sibling level, as find_matching_se() does;
+ * comparing leaf vruntimes or deadlines from different groups is invalid.
+ */
+bool sched_fair_can_replace_ux(struct rq *rq, struct task_struct *candidate,
+			       struct task_struct *picked)
+{
+	struct sched_entity *se, *candidate_se, *picked_se;
+	u64 now;
+
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_irqs_disabled();
+
+	if (!candidate || !picked || task_rq(candidate) != rq ||
+	    task_rq(picked) != rq || candidate->sched_class != &fair_sched_class ||
+	    picked->sched_class != &fair_sched_class ||
+	    !task_on_rq_queued(candidate) || !task_on_rq_queued(picked))
+		return false;
+
+	if (task_is_throttled(candidate) || task_is_throttled(picked))
+		return false;
+
+	now = rq_clock_task(rq);
+	if (!ux_hierarchy_eligible(rq, &candidate->se, now) ||
+	    !ux_hierarchy_eligible(rq, &picked->se, now))
+		return false;
+
+	if (candidate == picked)
+		return true;
+
+	/* Do not replace a protected current on the candidate's path. */
+	se = &candidate->se;
+	for_each_sched_entity(se) {
+		struct cfs_rq *cfs_rq = cfs_rq_of(se);
+		struct sched_entity *curr = cfs_rq->curr;
+
+		if (curr && curr->on_rq && curr != se &&
+		    entity_eligible(cfs_rq, curr) && protect_slice(curr))
+			return false;
+	}
+
+	candidate_se = &candidate->se;
+	picked_se = &picked->se;
+	find_matching_se(&candidate_se, &picked_se);
+	if (cfs_rq_of(candidate_se) != cfs_rq_of(picked_se))
+		return false;
+
+	/*
+	 * Leaving the picked subtree must not bypass a protected lower-level
+	 * current. Above the shared sibling level both choices keep the same
+	 * ancestor. Returning to a protected candidate sibling is allowed.
+	 */
+	se = &picked->se;
+	for_each_sched_entity(se) {
+		struct cfs_rq *cfs_rq = cfs_rq_of(se);
+		struct sched_entity *curr = cfs_rq->curr;
+
+		if (curr && curr->on_rq && curr != candidate_se &&
+		    entity_eligible(cfs_rq, curr) && protect_slice(curr))
+			return false;
+		if (se == picked_se)
+			break;
+	}
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(sched_fair_can_replace_ux);
+
 #if !defined(CONFIG_CFS_BANDWIDTH) || !defined(CONFIG_NO_HZ_FULL)
 static inline void sched_fair_update_stop_tick(struct rq *rq, struct task_struct *p) {}
 #endif
@@ -8662,6 +8763,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = this_rq()->rd;
 	int cpu, best_energy_cpu, target = -1;
+	int vendor_target = -1;
 	int prev_fits = -1, best_fits = -1;
 	unsigned long best_actual_cap = 0;
 	unsigned long prev_actual_cap = 0;
@@ -8670,6 +8772,10 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	struct energy_env eenv;
 
 	sync_entity_load_avg(&p->se);
+
+	trace_android_rvh_find_energy_efficient_cpu(p, prev_cpu, sync, &vendor_target);
+	if (vendor_target >= 0)
+		return vendor_target;
 
 	rcu_read_lock();
 	pd = rcu_dereference(rd->pd);
@@ -9789,6 +9895,48 @@ static inline int task_is_ineligible_on_dst_cpu(struct task_struct *p, int dest_
 
 	return 0;
 }
+
+/*
+ * Read-only checks for a direct migration of a queued fair task. The caller
+ * holds src_rq with IRQs disabled, keeps p alive, and holds RCU for task-group
+ * state. No destination rq or blocked lock is acquired here.
+ *
+ * Unlike can_migrate_task(), this does not update load-balance statistics or
+ * relax eligibility after failed balance attempts. Callers choosing strict
+ * eligibility pass true; the destination test uses the core PLACE_LAG rules.
+ */
+bool sched_can_migrate_queued_task(struct task_struct *p, struct rq *src_rq,
+				   int dst_cpu, bool check_eligibility)
+{
+	lockdep_assert_rq_held(src_rq);
+	lockdep_assert_irqs_disabled();
+	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+			"sched_can_migrate_queued_task requires RCU");
+
+	if (task_rq(p) != src_rq || p->sched_class != &fair_sched_class ||
+	    !task_on_rq_queued(p))
+		return false;
+
+	if (p->se.sched_delayed || task_is_blocked(p) ||
+	    is_migration_disabled(p) || kthread_is_per_cpu(p))
+		return false;
+
+	if ((unsigned int)dst_cpu >= nr_cpu_ids || dst_cpu == cpu_of(src_rq) ||
+	    !cpu_active(dst_cpu) || !cpumask_test_cpu(dst_cpu, p->cpus_ptr))
+		return false;
+
+	if (task_on_cpu(src_rq, p) || task_current_donor(src_rq, p))
+		return false;
+
+	if (lb_throttled_hierarchy(p, dst_cpu))
+		return false;
+
+	if (check_eligibility && task_is_ineligible_on_dst_cpu(p, dst_cpu))
+		return false;
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(sched_can_migrate_queued_task);
 
 /*
  * can_migrate_task - may task p from runqueue rq be migrated to this_cpu?

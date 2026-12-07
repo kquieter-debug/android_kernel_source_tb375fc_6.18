@@ -6755,6 +6755,55 @@ struct task_struct *pick_task(struct rq *rq, struct rq_flags *rf)
 }
 EXPORT_SYMBOL_GPL(pick_task);
 
+#ifdef CONFIG_SMP
+/**
+ * pick_migrate_task - select queued work while the local stopper is running
+ * @rq: locked and pinned current runqueue, with interrupts disabled
+ * @rf: the runqueue pin context, available to class callbacks that drop the lock
+ *
+ * The caller must enter without ordinary balance callbacks, as for rq_pin_lock().
+ * A balance_push callback is allowed. Skip the stop class without changing the
+ * stopper's identity, and leave selection side effects such as delayed dequeue
+ * to the real class implementation. No put-prev or set-next is performed.
+ *
+ * SCX deferred dispatch is handed to its existing hard IRQ work before return;
+ * the caller must finish its task/reference cleanup before enabling interrupts.
+ * Returns a task (including idle) or RETRY_TASK, without retrying internally.
+ */
+struct task_struct *pick_migrate_task(struct rq *rq, struct rq_flags *rf)
+{
+	struct sched_dl_entity *server = rq->dl_server;
+	const struct sched_class *class;
+	struct task_struct *p = NULL;
+
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_irqs_disabled();
+	assert_balance_callbacks_empty(rq);
+	if (WARN_ON_ONCE(rq != this_rq() || rq->stop != current ||
+			 rq->donor != current))
+		return RETRY_TASK;
+
+	rq->dl_server = NULL;
+	for_each_active_class(class) {
+		if (class == &stop_sched_class)
+			continue;
+		p = class->pick_task(rq, rf);
+		if (p)
+			break;
+	}
+	rq->dl_server = server;
+#ifdef CONFIG_SCHED_CLASS_EXT
+	scx_defer_migration_pick(rq);
+#endif
+	assert_balance_callbacks_empty(rq);
+	if (p)
+		return p;
+
+	BUG(); /* The idle class should always have a runnable task. */
+}
+EXPORT_SYMBOL_GPL(pick_migrate_task);
+#endif /* CONFIG_SMP */
+
 #ifdef CONFIG_SCHED_CORE
 static inline bool is_task_rq_idle(struct task_struct *t)
 {

@@ -10,6 +10,7 @@
 #include <linux/sched.h>
 #include <linux/cpuset.h>
 #include <linux/sched/debug.h>
+#include <linux/lenovo_sched.h>
 
 #include <uapi/linux/sched/types.h>
 
@@ -65,14 +66,43 @@ static int effective_prio(struct task_struct *p)
 	return p->prio;
 }
 
+static void lenovo_sched_snapshot(struct task_struct *p, struct sched_attr *attr)
+{
+	*attr = (struct sched_attr) {
+		.size = sizeof(*attr),
+		.sched_policy = p->policy,
+		.sched_flags = p->sched_reset_on_fork ? SCHED_FLAG_RESET_ON_FORK : 0,
+		.sched_nice = PRIO_TO_NICE(p->static_prio),
+	};
+	if (task_has_dl_policy(p)) {
+		__getparam_dl(p, attr);
+		attr->sched_priority = 0;
+		attr->sched_flags &= SCHED_FLAG_RESET_ON_FORK;
+	} else if (task_has_rt_policy(p)) {
+		attr->sched_priority = p->rt_priority;
+	} else if (fair_policy(p->policy) && p->se.custom_slice) {
+		attr->sched_runtime = p->se.slice;
+	}
+}
+
+static void lenovo_sched_finish(struct task_struct *p,
+		struct lenovo_sched_txn *txn, int result)
+{
+	txn->phase = LENOVO_SCHED_FINISH;
+	txn->result = result;
+	lenovo_sched_snapshot(p, &txn->after);
+	trace_android_rvh_lenovo_sched_txn(p, txn, NULL);
+}
+
 void set_user_nice(struct task_struct *p, long nice)
 {
+	struct lenovo_sched_txn txn = { .origin = LENOVO_SCHED_OTHER_NICE };
 	struct rq *rq;
 	int old_prio;
 	bool allowed = true;
 
 	trace_android_rvh_set_user_nice(p, &nice);
-	if (task_nice(p) == nice || nice < MIN_NICE || nice > MAX_NICE)
+	if (nice < MIN_NICE || nice > MAX_NICE)
 		return;
 	/*
 	 * We have to be careful, if called from sys_setpriority(),
@@ -83,9 +113,12 @@ void set_user_nice(struct task_struct *p, long nice)
 
 	update_rq_clock(rq);
 
+	lenovo_sched_snapshot(p, &txn.before);
 	trace_android_rvh_set_user_nice_locked(p, &nice, &allowed);
-	if (!allowed)
+	if (!allowed || nice < MIN_NICE || nice > MAX_NICE)
 		return;
+	if (task_nice(p) == nice)
+		goto notify;
 
 	/*
 	 * The RT priorities are set via sched_setscheduler(), but we still
@@ -95,7 +128,7 @@ void set_user_nice(struct task_struct *p, long nice)
 	 */
 	if (task_has_dl_policy(p) || task_has_rt_policy(p)) {
 		p->static_prio = NICE_TO_PRIO(nice);
-		return;
+		goto notify;
 	}
 
 	scoped_guard (sched_change, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK) {
@@ -110,6 +143,8 @@ void set_user_nice(struct task_struct *p, long nice)
 	 * lowered its priority, then reschedule its CPU:
 	 */
 	p->sched_class->prio_changed(rq, p, old_prio);
+notify:
+	lenovo_sched_finish(p, &txn, 0);
 }
 EXPORT_SYMBOL(set_user_nice);
 
@@ -541,10 +576,34 @@ req_priv:
 	return 0;
 }
 
-int __sched_setscheduler(struct task_struct *p,
-			 const struct sched_attr *attr,
-			 bool user, bool pi)
+static void lenovo_sched_project(struct lenovo_sched_txn *txn,
+		const struct sched_attr *attr)
 {
+	txn->after = txn->before;
+	txn->after.sched_policy = attr->sched_policy;
+	txn->after.sched_flags = attr->sched_flags & SCHED_FLAG_RESET_ON_FORK;
+	txn->after.sched_priority = 0;
+	txn->after.sched_runtime = 0;
+	if (fair_policy(attr->sched_policy)) {
+		txn->after.sched_nice = attr->sched_nice;
+		if (attr->sched_runtime)
+			txn->after.sched_runtime = clamp_t(u64, attr->sched_runtime,
+						 NSEC_PER_MSEC / 10,
+						 NSEC_PER_MSEC * 100);
+	} else {
+		txn->after.sched_priority = attr->sched_priority;
+	}
+}
+
+static int __sched_setscheduler_token(struct task_struct *p,
+			 const struct sched_attr *attr, bool user, bool pi,
+			 const struct lenovo_sched_token *token)
+{
+	struct lenovo_sched_txn txn = {
+		.origin = token ? LENOVO_SCHED_WORKER : LENOVO_SCHED_OTHER_SETATTR,
+	};
+	struct sched_attr worker_attr;
+	bool prepared = false;
 	int oldpolicy = -1, policy = attr->sched_policy;
 	int retval, oldprio, newprio;
 	const struct sched_class *prev_class, *next_class;
@@ -634,6 +693,32 @@ recheck:
 	if (retval)
 		goto unlock;
 
+	lenovo_sched_snapshot(p, &txn.before);
+	if (token) {
+		if (p->policy != SCHED_NORMAL && p->policy != SCHED_BATCH &&
+		    p->policy != SCHED_FIFO && p->policy != SCHED_RR) {
+			retval = -EINVAL;
+			goto unlock;
+		}
+		/* A worker must not alter an external RESET_ON_FORK setting. */
+		worker_attr = *attr;
+		reset_on_fork = p->sched_reset_on_fork;
+		worker_attr.sched_flags = reset_on_fork ? SCHED_FLAG_RESET_ON_FORK : 0;
+		attr = &worker_attr;
+		txn.token = *token;
+		txn.phase = LENOVO_SCHED_PREPARE;
+		txn.result = 0;
+		lenovo_sched_project(&txn, attr);
+		retval = -ENODEV;
+		prepared = true;
+		trace_android_rvh_lenovo_sched_txn(p, &txn, &retval);
+		if (retval) {
+			if (retval > 0)
+				retval = -EINVAL;
+			goto unlock;
+		}
+	}
+
 	/*
 	 * If not changing anything there's no need to proceed further,
 	 * but store a possible modification of reset_on_fork.
@@ -690,9 +775,15 @@ change:
 	/* Re-check policy now with rq lock held: */
 	if (unlikely(oldpolicy != -1 && oldpolicy != p->policy)) {
 		policy = oldpolicy = -1;
+		if (prepared) {
+			lenovo_sched_finish(p, &txn, -EAGAIN);
+			prepared = false;
+		}
 		task_rq_unlock(rq, p, &rf);
-		if (cpuset_locked)
+		if (cpuset_locked) {
 			cpuset_unlock();
+			cpuset_locked = false;
+		}
 		goto recheck;
 	}
 
@@ -754,6 +845,7 @@ change:
 	}
 
 	check_class_changed(rq, p, prev_class, oldprio);
+	lenovo_sched_finish(p, &txn, 0);
 
 	/* Avoid rq from going away on us: */
 	preempt_disable();
@@ -773,11 +865,39 @@ change:
 	return 0;
 
 unlock:
+	if (prepared || !retval)
+		lenovo_sched_finish(p, &txn, retval);
 	task_rq_unlock(rq, p, &rf);
 	if (cpuset_locked)
 		cpuset_unlock();
 	return retval;
 }
+
+int __sched_setscheduler(struct task_struct *p, const struct sched_attr *attr,
+			 bool user, bool pi)
+{
+	return __sched_setscheduler_token(p, attr, user, pi, NULL);
+}
+
+int sched_setattr_lenovo_worker(struct task_struct *p,
+		const struct sched_attr *attr, const struct lenovo_sched_token *token)
+{
+	if (!p || !attr || !token)
+		return -EINVAL;
+	if (attr->sched_policy != SCHED_NORMAL && attr->sched_policy != SCHED_BATCH &&
+	    attr->sched_policy != SCHED_FIFO && attr->sched_policy != SCHED_RR)
+		return -EINVAL;
+	if (attr->sched_flags & ~SCHED_FLAG_RESET_ON_FORK)
+		return -EINVAL;
+	if (attr->sched_nice < MIN_NICE || attr->sched_nice > MAX_NICE ||
+	    attr->sched_deadline || attr->sched_period ||
+	    attr->sched_util_min || attr->sched_util_max ||
+	    (rt_policy(attr->sched_policy) && attr->sched_runtime))
+		return -EINVAL;
+
+	return __sched_setscheduler_token(p, attr, false, true, token);
+}
+EXPORT_SYMBOL_GPL(sched_setattr_lenovo_worker);
 
 static int _sched_setscheduler(struct task_struct *p, int policy,
 			       const struct sched_param *param, bool check)

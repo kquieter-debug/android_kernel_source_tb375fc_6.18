@@ -1347,7 +1347,8 @@ struct rq {
 	struct list_head	cfsb_csd_list;
 #endif
 
-	ANDROID_KABI_RESERVE(1);
+	/* Preserve the inline MediaTek per-runqueue state in the reserved slot. */
+	ANDROID_KABI_USE(1, u64 android_vendor_data1[1]);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
@@ -3982,6 +3983,18 @@ static inline void init_sched_mm_cid(struct task_struct *t) { }
 
 extern u64 avg_vruntime(struct cfs_rq *cfs_rq);
 extern int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se);
+/*
+ * Read-only UX legality: rq held, IRQs disabled, both queued tasks kept alive.
+ * All entity levels must be eligible, unthrottled and freshly accounted;
+ * protected current slices cannot be displaced. Proxy lookup remains core's.
+ * This does not rank tasks: cross-group ordering must compare shared-cfs_rq
+ * sibling entities, never leaf vruntime/deadline values from different groups.
+ */
+extern bool sched_fair_can_replace_ux(struct rq *rq, struct task_struct *candidate,
+				      struct task_struct *picked);
+/* Caller holds source rq, IRQs disabled, a live task and RCU. */
+extern bool sched_can_migrate_queued_task(struct task_struct *p, struct rq *src_rq,
+					  int dst_cpu, bool check_eligibility);
 static inline
 void __move_queued_task_locked(struct rq *src_rq, struct rq *dst_rq, struct task_struct *task)
 {

@@ -349,6 +349,9 @@ extern void io_schedule(void);
 extern int select_fallback_rq(int cpu, struct task_struct *p);
 struct rq_flags;
 extern struct task_struct *pick_task(struct rq *rq, struct rq_flags *rf);
+#ifdef CONFIG_SMP
+extern struct task_struct *pick_migrate_task(struct rq *rq, struct rq_flags *rf);
+#endif
 
 /* wrapper functions to trace from this header file */
 DECLARE_TRACEPOINT(sched_set_state_tp);
@@ -1668,7 +1671,8 @@ struct task_struct {
 	struct callback_head		mce_kill_me;
 	int				mce_count;
 #endif
-	ANDROID_VENDOR_DATA_ARRAY(1, 6);
+	/* TB375FC MediaTek inline task state needs the original 512-byte slot. */
+	ANDROID_VENDOR_DATA_ARRAY(1, 64);
 	ANDROID_OEM_DATA_ARRAY(1, 6);
 
 #ifdef CONFIG_KRETPROBES

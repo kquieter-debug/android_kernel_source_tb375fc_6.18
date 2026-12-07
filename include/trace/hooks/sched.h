@@ -11,6 +11,10 @@
  * mechanism for vendor modules to hook and extend functionality
  */
 struct task_struct;
+DECLARE_RESTRICTED_HOOK(android_rvh_find_energy_efficient_cpu,
+	TP_PROTO(struct task_struct *p, int prev_cpu, int sync, int *new_cpu),
+	TP_ARGS(p, prev_cpu, sync, new_cpu), 1);
+
 DECLARE_RESTRICTED_HOOK(android_rvh_select_task_rq_fair,
 	TP_PROTO(struct task_struct *p, int prev_cpu, int sd_flag, int wake_flags, int *new_cpu),
 	TP_ARGS(p, prev_cpu, sd_flag, wake_flags, new_cpu), 1);
@@ -584,6 +588,12 @@ DECLARE_RESTRICTED_HOOK(android_rvh_task_fits_cpu,
 	TP_PROTO(struct task_struct *tsk, unsigned long util, unsigned long uclamp_min,
 		 unsigned long uclamp_max, int cpu, bool *fits, bool *done),
 	TP_ARGS(tsk, util, uclamp_min, uclamp_max, cpu, fits, done), 1);
+
+struct lenovo_sched_txn;
+DECLARE_RESTRICTED_HOOK(android_rvh_lenovo_sched_txn,
+	TP_PROTO(struct task_struct *p, const struct lenovo_sched_txn *txn,
+		 int *prepare_error),
+	TP_ARGS(p, txn, prepare_error), 1);
 
 /* macro versions of hooks are no longer required */
 #endif /* _TRACE_HOOK_SCHED_H */
