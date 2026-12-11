@@ -15,6 +15,16 @@ config ARM_FFA_TRANSPORT
 	  This driver provides interface for all the client drivers making
 	  use of the features offered by ARM FF-A.
 
+config ARM_FFA_TB375FC_V1_0_COMPAT
+	bool "TB375FC firmware FF-A 1.0 compatibility"
+	depends on ARM_FFA_TRANSPORT
+	default n
+	help
+	  Keep the TB375FC MT6897 firmware's FF-A 1.0 negotiation and memory
+	  lend attributes while using the core driver as the only transport.
+	  This is additionally restricted at runtime to the MT6897 platform.
+	  Other devices keep the standard version negotiation and attributes.
+
 config ARM_FFA_SMCCC
 	bool
 	default ARM_FFA_TRANSPORT

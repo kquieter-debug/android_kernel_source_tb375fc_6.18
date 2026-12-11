@@ -36,6 +36,7 @@
 #include <linux/module.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -77,6 +78,7 @@ struct ffa_drv_info {
 	void *tx_buffer;
 	size_t rxtx_bufsz;
 	bool mem_ops_native;
+	bool tb375fc_v1_0_compat;
 	bool msg_direct_req2_supp;
 	bool bitmap_created;
 	bool bus_notifier_registered;
@@ -103,25 +105,27 @@ static struct ffa_drv_info *drv_info;
  * by the caller(FFA_DRIVER_VERSION passed as parameter to FFA_VERSION),
  * it must return the NOT_SUPPORTED error code.
  */
-static u32 ffa_compatible_version_find(u32 version)
+static u32 ffa_compatible_version_find(u32 version, u32 driver_version)
 {
 	u16 major = FFA_MAJOR_VERSION(version), minor = FFA_MINOR_VERSION(version);
-	u16 drv_major = FFA_MAJOR_VERSION(FFA_DRIVER_VERSION);
-	u16 drv_minor = FFA_MINOR_VERSION(FFA_DRIVER_VERSION);
+	u16 drv_major = FFA_MAJOR_VERSION(driver_version);
+	u16 drv_minor = FFA_MINOR_VERSION(driver_version);
 
 	if ((major < drv_major) || (major == drv_major && minor <= drv_minor))
 		return version;
 
 	pr_info("Firmware version higher than driver version, downgrading\n");
-	return FFA_DRIVER_VERSION;
+	return driver_version;
 }
 
 static int ffa_version_check(u32 *version)
 {
+	u32 driver_version = drv_info->tb375fc_v1_0_compat ?
+			     FFA_VERSION_1_0 : FFA_DRIVER_VERSION;
 	ffa_value_t ver;
 
 	invoke_ffa_fn((ffa_value_t){
-		      .a0 = FFA_VERSION, .a1 = FFA_DRIVER_VERSION,
+		      .a0 = FFA_VERSION, .a1 = driver_version,
 		      }, &ver);
 
 	if ((s32)ver.a0 == FFA_RET_NOT_SUPPORTED) {
@@ -145,11 +149,11 @@ static int ffa_version_check(u32 *version)
 		return -EINVAL;
 	}
 
-	pr_info("Driver version %d.%d\n", FFA_MAJOR_VERSION(FFA_DRIVER_VERSION),
-		FFA_MINOR_VERSION(FFA_DRIVER_VERSION));
+	pr_info("Driver version %d.%d\n", FFA_MAJOR_VERSION(driver_version),
+		FFA_MINOR_VERSION(driver_version));
 	pr_info("Firmware version %d.%d found\n", FFA_MAJOR_VERSION(ver.a0),
 		FFA_MINOR_VERSION(ver.a0));
-	*version = ffa_compatible_version_find(ver.a0);
+	*version = ffa_compatible_version_find(ver.a0, driver_version);
 
 	return 0;
 }
@@ -633,6 +637,11 @@ static u32 ffa_get_num_pages_sg(struct scatterlist *sg)
 
 static u16 ffa_memory_attributes_get(u32 func_id)
 {
+	/* The TB375FC 1.0 firmware expects these attributes for LEND too. */
+	if (drv_info->tb375fc_v1_0_compat)
+		return FFA_MEM_NORMAL | FFA_MEM_WRITE_BACK |
+		       FFA_MEM_INNER_SHAREABLE;
+
 	/*
 	 * For the memory lend or donate operation, if the receiver is a PE or
 	 * a proxy endpoint, the owner/sender must not specify the attributes
@@ -2078,6 +2087,13 @@ static int __init ffa_init(void)
 	drv_info = kzalloc(sizeof(*drv_info), GFP_KERNEL);
 	if (!drv_info)
 		return -ENOMEM;
+
+	/* Opt in only in this device kernel and on its actual DT platform. */
+	drv_info->tb375fc_v1_0_compat =
+		IS_ENABLED(CONFIG_ARM_FFA_TB375FC_V1_0_COMPAT) &&
+		of_machine_is_compatible("mediatek,MT6897");
+	if (drv_info->tb375fc_v1_0_compat)
+		pr_info("TB375FC firmware compatibility: FF-A 1.0\n");
 
 	ret = ffa_version_check(&drv_info->version);
 	if (ret)
