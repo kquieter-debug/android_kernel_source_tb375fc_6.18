@@ -11,6 +11,16 @@
  * mechanism for vendor modules to hook and extend functionality
  */
 struct module;
+/*
+ * The allocation remains mapped and owned by the module allocator here.
+ * A security owner may clear allow to quarantine it instead of returning it
+ * to execmem. The event deliberately has no module pointer: successful init
+ * allocations are released asynchronously after their metadata is detached.
+ */
+DECLARE_RESTRICTED_HOOK(android_rvh_module_memory_release,
+		TP_PROTO(void *base, unsigned int size, bool *allow),
+		TP_ARGS(base, size, allow), 1);
+
 DECLARE_HOOK(android_vh_free_mod_mem,
 		TP_PROTO(const struct module *mod),
 		TP_ARGS(mod));

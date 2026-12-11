@@ -170,13 +170,25 @@ static inline bool cap_ambient_invariant_ok(const struct cred *cred)
 					  cred->cap_inheritable));
 }
 
+#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
+/* Keep tracepoint headers out of this widely included credential header. */
+extern void __notify_override_creds(const struct cred *cred);
+extern void __notify_revert_creds(const struct cred *cred);
+#endif
+
 static inline const struct cred *override_creds(const struct cred *override_cred)
 {
+#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
+	__notify_override_creds(override_cred);
+#endif
 	return rcu_replace_pointer(current->cred, override_cred, 1);
 }
 
 static inline const struct cred *revert_creds(const struct cred *revert_cred)
 {
+#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
+	__notify_revert_creds(revert_cred);
+#endif
 	return rcu_replace_pointer(current->cred, revert_cred, 1);
 }
 

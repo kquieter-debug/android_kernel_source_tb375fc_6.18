@@ -1378,11 +1378,29 @@ static void module_memory_restore_rox(struct module *mod)
 	}
 }
 
+static void module_memory_release(void *base, unsigned int size)
+{
+	bool allow = true;
+
+	if (!base)
+		return;
+
+	trace_android_rvh_module_memory_release(base, size, &allow);
+	if (!allow) {
+		/* Keep the allocation out of execmem's cache and page allocator. */
+		pr_err("module: quarantined allocation %px size %u; not freed\n",
+		       base, size);
+		return;
+	}
+
+	execmem_free(base);
+}
+
 static void module_memory_free(struct module *mod, enum mod_mem_type type)
 {
 	struct module_memory *mem = &mod->mem[type];
 
-	execmem_free(mem->base);
+	module_memory_release(mem->base, mem->size);
 }
 
 static void free_mod_mem(struct module *mod)
@@ -3021,6 +3039,9 @@ struct mod_initfree {
 	void *init_text;
 	void *init_data;
 	void *init_rodata;
+	unsigned int init_text_size;
+	unsigned int init_data_size;
+	unsigned int init_rodata_size;
 };
 
 static void do_free_init(struct work_struct *w)
@@ -3034,9 +3055,9 @@ static void do_free_init(struct work_struct *w)
 
 	llist_for_each_safe(pos, n, list) {
 		initfree = container_of(pos, struct mod_initfree, node);
-		execmem_free(initfree->init_text);
-		execmem_free(initfree->init_data);
-		execmem_free(initfree->init_rodata);
+		module_memory_release(initfree->init_text, initfree->init_text_size);
+		module_memory_release(initfree->init_data, initfree->init_data_size);
+		module_memory_release(initfree->init_rodata, initfree->init_rodata_size);
 		kfree(initfree);
 	}
 }
@@ -3083,6 +3104,9 @@ static noinline int do_init_module(struct module *mod)
 	freeinit->init_text = mod->mem[MOD_INIT_TEXT].base;
 	freeinit->init_data = mod->mem[MOD_INIT_DATA].base;
 	freeinit->init_rodata = mod->mem[MOD_INIT_RODATA].base;
+	freeinit->init_text_size = mod->mem[MOD_INIT_TEXT].size;
+	freeinit->init_data_size = mod->mem[MOD_INIT_DATA].size;
+	freeinit->init_rodata_size = mod->mem[MOD_INIT_RODATA].size;
 
 	do_mod_ctors(mod);
 	/* Start the module */

@@ -19,6 +19,7 @@
 #include <linux/binfmts.h>
 #include <linux/cn_proc.h>
 #include <linux/uidgid.h>
+#include <trace/hooks/creds.h>
 
 #if 0
 #define kdebug(FMT, ...)						\
@@ -121,6 +122,9 @@ void exit_creds(struct task_struct *tsk)
 	kdebug("exit_creds(%u,%p,%p,{%ld})", tsk->pid, tsk->real_cred, tsk->cred,
 	       atomic_long_read(&tsk->cred->usage));
 
+	/* Fork rollback also drops credentials but never owned a live task entry. */
+	if (tsk->exit_state)
+		trace_android_rvh_exit_creds(tsk, tsk->cred);
 	real_cred = (struct cred *) tsk->real_cred;
 	tsk->real_cred = NULL;
 
@@ -435,6 +439,8 @@ int commit_creds(struct cred *new)
 	 */
 	if (new->user != old->user || new->user_ns != old->user_ns)
 		inc_rlimit_ucounts(new->ucounts, UCOUNT_RLIMIT_NPROC, 1);
+	/* Synchronize security mirrors before the new credentials are visible. */
+	trace_android_rvh_commit_creds(task, new);
 	rcu_assign_pointer(task->real_cred, new);
 	rcu_assign_pointer(task->cred, new);
 	if (new->user != old->user || new->user_ns != old->user_ns)
@@ -458,6 +464,21 @@ int commit_creds(struct cred *new)
 	return 0;
 }
 EXPORT_SYMBOL(commit_creds);
+
+#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
+/* Notify before the inline exchanges, without changing reference ownership. */
+void __notify_override_creds(const struct cred *cred)
+{
+	trace_android_rvh_override_creds(current, cred);
+}
+EXPORT_SYMBOL(__notify_override_creds);
+
+void __notify_revert_creds(const struct cred *cred)
+{
+	trace_android_rvh_revert_creds(current, cred);
+}
+EXPORT_SYMBOL(__notify_revert_creds);
+#endif
 
 /**
  * abort_creds - Discard a set of credentials and unlock the current task
