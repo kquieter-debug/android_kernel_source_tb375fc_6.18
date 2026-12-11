@@ -95,6 +95,12 @@ DECLARE_RESTRICTED_HOOK(android_rvh_set_user_nice_locked,
 	TP_PROTO(struct task_struct *p, long *nice, bool *allowed),
 	TP_ARGS(p, nice, allowed), 1);
 
+/* The original request survives any early hook's range normalization. */
+DECLARE_RESTRICTED_HOOK(android_rvh_set_user_nice_request_locked,
+	TP_PROTO(struct task_struct *p, long requested_nice, long *nice,
+		 bool *allowed),
+	TP_ARGS(p, requested_nice, nice, allowed), 1);
+
 DECLARE_RESTRICTED_HOOK(android_rvh_setscheduler,
 	TP_PROTO(struct task_struct *p),
 	TP_ARGS(p), 1);

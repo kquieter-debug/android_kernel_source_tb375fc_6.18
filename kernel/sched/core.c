@@ -5362,6 +5362,7 @@ late_initcall(sched_core_sysctl_init);
 int sched_fork(u64 clone_flags, struct task_struct *p)
 {
 	int should_scx = 0;
+	int static_prio;
 
 	trace_android_rvh_sched_fork(p);
 
@@ -5377,7 +5378,11 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 	 * Make sure we do not leak PI boosting priority to the child.
 	 */
 	p->prio = current->normal_prio;
+	static_prio = p->static_prio;
 	trace_android_rvh_prepare_prio_fork(p);
+	/* The child is still TASK_NEW; initialize any hook-adjusted nice weight. */
+	if (p->static_prio != static_prio)
+		set_load_weight(p, false);
 
 	uclamp_fork(p);
 

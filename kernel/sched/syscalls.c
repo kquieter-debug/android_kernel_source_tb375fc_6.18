@@ -97,6 +97,7 @@ static void lenovo_sched_finish(struct task_struct *p,
 void set_user_nice(struct task_struct *p, long nice)
 {
 	struct lenovo_sched_txn txn = { .origin = LENOVO_SCHED_OTHER_NICE };
+	const long requested_nice = nice;
 	struct rq *rq;
 	int old_prio;
 	bool allowed = true;
@@ -115,6 +116,8 @@ void set_user_nice(struct task_struct *p, long nice)
 
 	lenovo_sched_snapshot(p, &txn.before);
 	trace_android_rvh_set_user_nice_locked(p, &nice, &allowed);
+	trace_android_rvh_set_user_nice_request_locked(p, requested_nice, &nice,
+						    &allowed);
 	if (!allowed || nice < MIN_NICE || nice > MAX_NICE)
 		return;
 	if (task_nice(p) == nice)
