@@ -155,6 +155,56 @@ static inline void rwsem_clear_owner(struct rw_semaphore *sem)
 }
 
 /*
+ * Snapshot a live writer for vendor lock inheritance.  wait_lock serializes
+ * the caller's donation state, but does not itself pin sem->owner.  Readers
+ * leave stale owner hints, so never dereference a reader-owned value here.
+ * The caller must put_task_struct() and separately synchronize writer release.
+ */
+struct task_struct *rwsem_get_writer_owner(struct rw_semaphore *sem)
+{
+	struct task_struct *owner = NULL;
+	unsigned long val;
+
+	lockdep_assert_held(&sem->wait_lock);
+	rcu_read_lock();
+	val = atomic_long_read(&sem->owner);
+	if (!val || (val & RWSEM_OWNER_FLAGS_MASK) ||
+	    !(atomic_long_read(&sem->count) & RWSEM_WRITER_LOCKED))
+		goto out;
+
+	owner = tryget_task_struct((struct task_struct *)val);
+	if (owner && (atomic_long_read(&sem->owner) != val ||
+		      !(atomic_long_read(&sem->count) & RWSEM_WRITER_LOCKED))) {
+		put_task_struct(owner);
+		owner = NULL;
+	}
+ out:
+	rcu_read_unlock();
+	return owner;
+}
+EXPORT_SYMBOL_GPL(rwsem_get_writer_owner);
+#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
+EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rwsem_inherit_update);
+#endif
+
+static struct task_struct *rwsem_inherit_get_owner(struct rw_semaphore *sem)
+{
+	if (!trace_android_vh_rwsem_inherit_update_enabled())
+		return NULL;
+	return rwsem_get_writer_owner(sem);
+}
+
+static void rwsem_inherit_update(struct rw_semaphore *sem,
+				 struct task_struct *owner)
+{
+	if (!owner)
+		return;
+	/* Never acquire pi_lock/rq locks while holding sem->wait_lock. */
+	trace_android_vh_rwsem_inherit_update(sem, owner);
+	put_task_struct(owner);
+}
+
+/*
  * Test the flags in the owner field.
  */
 static inline bool rwsem_test_oflags(struct rw_semaphore *sem, long flags)
@@ -1111,6 +1161,7 @@ rwsem_down_read_slowpath(struct rw_semaphore *sem, long count, unsigned int stat
 {
 	long adjustment = -RWSEM_READER_BIAS;
 	long rcnt = (count >> RWSEM_READER_SHIFT);
+	struct task_struct *inherit_owner;
 	struct rwsem_waiter waiter;
 	DEFINE_WAKE_Q(wake_q);
 	bool already_on_list = false;
@@ -1193,7 +1244,9 @@ queue:
 
 	rwsem_cond_wake_waiter(sem, count, &wake_q);
 	trace_android_vh_rwsem_wake(sem);
+	inherit_owner = rwsem_inherit_get_owner(sem);
 	raw_spin_unlock_irq(&sem->wait_lock);
+	rwsem_inherit_update(sem, inherit_owner);
 
 	if (!wake_q_empty(&wake_q))
 		wake_up_q(&wake_q);
@@ -1260,6 +1313,7 @@ out_nolock:
 static struct rw_semaphore __sched *
 rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 {
+	struct task_struct *inherit_owner;
 	struct rwsem_waiter waiter;
 	DEFINE_WAKE_Q(wake_q);
 	bool already_on_list = false;
@@ -1306,6 +1360,13 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 	}
 
 	trace_android_vh_rwsem_wake(sem);
+	inherit_owner = rwsem_inherit_get_owner(sem);
+	if (inherit_owner) {
+		/* Run synchronous inheritance before setting a sleeping state. */
+		raw_spin_unlock_irq(&sem->wait_lock);
+		rwsem_inherit_update(sem, inherit_owner);
+		raw_spin_lock_irq(&sem->wait_lock);
+	}
 	/* wait until we successfully acquire the lock */
 	trace_android_vh_rwsem_write_wait_start(sem);
 	set_current_state(state);

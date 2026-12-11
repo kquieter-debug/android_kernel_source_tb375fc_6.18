@@ -142,6 +142,9 @@ static inline int rwsem_is_contended(struct rw_semaphore *sem)
 	return !list_empty(&sem->wait_list);
 }
 
+/* Live writer snapshot with a task reference; caller holds wait_lock. */
+struct task_struct *rwsem_get_writer_owner(struct rw_semaphore *sem);
+
 #if defined(CONFIG_DEBUG_RWSEMS) || defined(CONFIG_DETECT_HUNG_TASK_BLOCKER)
 /*
  * Return just the real task structure pointer of the owner

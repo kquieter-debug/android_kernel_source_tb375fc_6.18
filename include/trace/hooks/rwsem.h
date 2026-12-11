@@ -11,6 +11,11 @@
  */
 struct rw_semaphore;
 struct rwsem_waiter;
+struct task_struct;
+/* Called without wait_lock; the core holds owner alive for the callback. */
+DECLARE_HOOK(android_vh_rwsem_inherit_update,
+	TP_PROTO(struct rw_semaphore *sem, struct task_struct *owner),
+	TP_ARGS(sem, owner));
 DECLARE_HOOK(android_vh_rwsem_init,
 	TP_PROTO(struct rw_semaphore *sem),
 	TP_ARGS(sem));
