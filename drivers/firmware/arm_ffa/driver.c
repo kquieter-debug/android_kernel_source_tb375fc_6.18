@@ -1647,8 +1647,14 @@ ffa_bus_notifier(struct notifier_block *nb, unsigned long action, void *data)
 		 * device's UUID and there is no need to workaround by copying
 		 * the same from the driver table.
 		 */
-		if (uuid_is_null(&fdev->uuid))
-			ffa_device_match_uuid(fdev, &id_table->uuid);
+		if (uuid_is_null(&fdev->uuid)) {
+			while (!uuid_is_null(&id_table->uuid)) {
+				ffa_device_match_uuid(fdev, &id_table->uuid);
+				if (!uuid_is_null(&fdev->uuid))
+					break;
+				id_table++;
+			}
+		}
 
 		return NOTIFY_OK;
 	}
