@@ -8438,6 +8438,7 @@ unsigned long cpu_util_cfs(int cpu)
 {
 	return cpu_util(cpu, NULL, -1, 0);
 }
+EXPORT_SYMBOL_GPL(cpu_util_cfs);
 
 unsigned long cpu_util_cfs_boost(int cpu)
 {
@@ -14442,6 +14443,7 @@ DEFINE_SCHED_CLASS(fair) = {
 	.uclamp_enabled		= 1,
 #endif
 };
+EXPORT_SYMBOL_GPL(fair_sched_class);
 
 void print_cfs_stats(struct seq_file *m, int cpu)
 {
