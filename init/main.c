@@ -107,6 +107,10 @@
 #include <linux/tb375fc_diag.h>
 #include <net/net_namespace.h>
 
+#ifdef CONFIG_PSTORE_RAM
+extern void __init ramoops_early_init(void);
+#endif
+
 #include <asm/io.h>
 #include <asm/setup.h>
 #include <asm/sections.h>
@@ -1175,6 +1179,9 @@ void start_kernel(void)
 	 * this. But we do want output early, in case something goes wrong.
 	 */
 	console_init();
+#ifdef CONFIG_PSTORE_RAM
+	ramoops_early_init();
+#endif
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);

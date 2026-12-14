@@ -28,6 +28,8 @@
 #define RAMOOPS_KERNMSG_HDR "===="
 #define MIN_MEM_SIZE 4096UL
 
+void __init ramoops_early_init(void);
+
 static ulong record_size = MIN_MEM_SIZE;
 module_param(record_size, ulong, 0400);
 MODULE_PARM_DESC(record_size,
@@ -107,6 +109,7 @@ struct ramoops_context {
 };
 
 static struct platform_device *dummy;
+static bool ramoops_registered;
 
 static int ramoops_pstore_open(struct pstore_info *psi)
 {
@@ -720,11 +723,9 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	return 0;
 }
 
-static int ramoops_probe(struct platform_device *pdev)
+static int ramoops_register(struct device *dev,
+			    struct ramoops_platform_data *pdata)
 {
-	struct device *dev = &pdev->dev;
-	struct ramoops_platform_data *pdata = dev->platform_data;
-	struct ramoops_platform_data pdata_local;
 	struct ramoops_context *cxt = &oops_cxt;
 	size_t dump_mem_sz;
 	phys_addr_t paddr;
@@ -734,18 +735,9 @@ static int ramoops_probe(struct platform_device *pdev)
 	 * Only a single ramoops area allowed at a time, so fail extra
 	 * probes.
 	 */
-	if (cxt->max_dump_cnt) {
+	if (ramoops_registered) {
 		pr_err("already initialized\n");
 		goto fail_out;
-	}
-
-	if (dev_of_node(dev) && !pdata) {
-		pdata = &pdata_local;
-		memset(pdata, 0, sizeof(*pdata));
-
-		err = ramoops_parse_dt(pdev, pdata);
-		if (err < 0)
-			goto fail_out;
 	}
 
 	/* Make sure we didn't get bogus platform data pointer. */
@@ -852,6 +844,7 @@ static int ramoops_probe(struct platform_device *pdev)
 		pr_err("registering with pstore failed\n");
 		goto fail_buf;
 	}
+	ramoops_registered = true;
 
 	/*
 	 * Update the module parameter variables as well so they are visible
@@ -881,6 +874,25 @@ fail_out:
 	return err;
 }
 
+static int ramoops_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct ramoops_platform_data *pdata = dev->platform_data;
+	struct ramoops_platform_data pdata_local;
+	int err;
+
+	if (dev_of_node(dev) && !pdata) {
+		pdata = &pdata_local;
+		memset(pdata, 0, sizeof(*pdata));
+
+		err = ramoops_parse_dt(pdev, pdata);
+		if (err < 0)
+			return err;
+	}
+
+	return ramoops_register(dev, pdata);
+}
+
 static void ramoops_remove(struct platform_device *pdev)
 {
 	struct ramoops_context *cxt = &oops_cxt;
@@ -891,6 +903,7 @@ static void ramoops_remove(struct platform_device *pdev)
 	cxt->pstore.bufsize = 0;
 
 	ramoops_free_przs(cxt);
+	ramoops_registered = false;
 }
 
 static const struct of_device_id dt_match[] = {
@@ -912,6 +925,53 @@ static inline void ramoops_unregister_dummy(void)
 {
 	platform_device_unregister(dummy);
 	dummy = NULL;
+}
+
+static void __init ramoops_fill_pdata(struct ramoops_platform_data *pdata)
+{
+	memset(pdata, 0, sizeof(*pdata));
+	pdata->mem_size = mem_size;
+	pdata->mem_address = mem_address;
+	pdata->mem_type = mem_type;
+	pdata->record_size = record_size;
+	pdata->console_size = ramoops_console_size;
+	pdata->ftrace_size = ramoops_ftrace_size;
+	pdata->pmsg_size = ramoops_pmsg_size;
+	/* If "max_reason" is set, its value has priority over "dump_oops". */
+	if (ramoops_max_reason >= 0)
+		pdata->max_reason = ramoops_max_reason;
+	/* Otherwise, if "dump_oops" is set, parse it into "max_reason". */
+	else if (ramoops_dump_oops != -1)
+		pdata->max_reason = ramoops_dump_oops ? KMSG_DUMP_OOPS
+						      : KMSG_DUMP_PANIC;
+	/* And if neither are explicitly set, use the default. */
+	else
+		pdata->max_reason = KMSG_DUMP_OOPS;
+	pdata->flags = RAMOOPS_FLAG_FTRACE_PER_CPU;
+
+	/*
+	 * For backwards compatibility ramoops.ecc=1 means 16 bytes ECC
+	 * (using 1 byte for ECC isn't much of use anyway).
+	 */
+	pdata->ecc_info.ecc_size = ramoops_ecc == 1 ? 16 : ramoops_ecc;
+}
+
+void __init ramoops_early_init(void)
+{
+	struct ramoops_platform_data pdata;
+
+	/*
+	 * Register ramoops right after console_init() so pstore console
+	 * receives all buffered early printk output and keeps recording even
+	 * if boot hangs before the postcore initcall.
+	 */
+	if (ramoops_registered || !mem_size)
+		return;
+
+	pr_info("registering early persistent store\n");
+	ramoops_fill_pdata(&pdata);
+	if (ramoops_register(NULL, &pdata))
+		pr_err("early persistent store registration failed, deferring to platform driver\n");
 }
 
 static void __init ramoops_register_dummy(void)
@@ -937,32 +997,7 @@ static void __init ramoops_register_dummy(void)
 		return;
 
 	pr_info("using module parameters\n");
-
-	memset(&pdata, 0, sizeof(pdata));
-	pdata.mem_size = mem_size;
-	pdata.mem_address = mem_address;
-	pdata.mem_type = mem_type;
-	pdata.record_size = record_size;
-	pdata.console_size = ramoops_console_size;
-	pdata.ftrace_size = ramoops_ftrace_size;
-	pdata.pmsg_size = ramoops_pmsg_size;
-	/* If "max_reason" is set, its value has priority over "dump_oops". */
-	if (ramoops_max_reason >= 0)
-		pdata.max_reason = ramoops_max_reason;
-	/* Otherwise, if "dump_oops" is set, parse it into "max_reason". */
-	else if (ramoops_dump_oops != -1)
-		pdata.max_reason = ramoops_dump_oops ? KMSG_DUMP_OOPS
-						     : KMSG_DUMP_PANIC;
-	/* And if neither are explicitly set, use the default. */
-	else
-		pdata.max_reason = KMSG_DUMP_OOPS;
-	pdata.flags = RAMOOPS_FLAG_FTRACE_PER_CPU;
-
-	/*
-	 * For backwards compatibility ramoops.ecc=1 means 16 bytes ECC
-	 * (using 1 byte for ECC isn't much of use anyway).
-	 */
-	pdata.ecc_info.ecc_size = ramoops_ecc == 1 ? 16 : ramoops_ecc;
+	ramoops_fill_pdata(&pdata);
 
 	dummy = platform_device_register_data(NULL, "ramoops", -1,
 			&pdata, sizeof(pdata));
@@ -976,6 +1011,9 @@ static void __init ramoops_register_dummy(void)
 static int __init ramoops_init(void)
 {
 	int ret;
+
+	if (ramoops_registered)
+		return 0;
 
 	ramoops_register_dummy();
 	ret = platform_driver_register(&ramoops_driver);
