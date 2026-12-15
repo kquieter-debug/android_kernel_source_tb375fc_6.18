@@ -970,6 +970,17 @@ void __init ramoops_early_init(void)
 
 	pr_info("registering early persistent store\n");
 	ramoops_fill_pdata(&pdata);
+	/*
+	 * This runs after console_init() but before vfs_caches_init(), so
+	 * cdev_map is still NULL.  PSTORE_FLAGS_PMSG would make
+	 * pstore_register() call register_chrdev() -> cdev_add() ->
+	 * kobj_map(NULL), which faults on domain->lock.  Bootloader bootargs
+	 * also override the built-in ramoops.pmsg_size=0, so force the early
+	 * instance to dmesg + console only; the late platform driver path
+	 * still gets the full geometry.
+	 */
+	pdata.pmsg_size = 0;
+	pdata.ftrace_size = 0;
 	if (ramoops_register(NULL, &pdata))
 		pr_err("early persistent store registration failed, deferring to platform driver\n");
 }
