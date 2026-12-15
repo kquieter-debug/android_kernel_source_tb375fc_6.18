@@ -16,6 +16,9 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/compiler.h>
 #include <linux/of.h>
@@ -455,6 +458,146 @@ static struct ramoops_context oops_cxt = {
 		.erase	= ramoops_pstore_erase,
 	},
 };
+
+#ifdef CONFIG_TB375FC_PID1_CAPTURE
+static bool tb375fc_pid1_capture_started;
+static struct delayed_work tb375fc_reboot_work;
+static struct delayed_work tb375fc_hb_work;
+
+static u32 tb375fc_snapshot_common(u32 status, bool heartbeat, u32 count,
+				   bool fault, u64 pc, u64 lr, u64 sp,
+				   u64 pstate, long err)
+{
+	struct pstore_info *psi = &oops_cxt.pstore;
+	struct kmsg_dump_iter iter;
+	struct persistent_ram_zone *prz;
+	unsigned long flags;
+	size_t len, head;
+	u32 result;
+	/* Leave room for the 12-byte PRZ header of the stock 4 KiB reader. */
+	const size_t limit = 4096 - 32;
+
+	if (!READ_ONCE(ramoops_registered))
+		return TB375FC_PID1_LOG_NOT_REGISTERED;
+	if (!mutex_trylock(&psi->read_mutex))
+		return TB375FC_PID1_LOG_READ_MUTEX_BUSY;
+	if (!raw_spin_trylock_irqsave(&psi->buf_lock, flags)) {
+		result = TB375FC_PID1_LOG_BUF_LOCK_BUSY;
+		goto out_mutex;
+	}
+	if (!oops_cxt.dprzs || !oops_cxt.max_dump_cnt) {
+		result = TB375FC_PID1_LOG_NO_DMESG;
+		goto out_spin;
+	}
+	if (!psi->buf || psi->bufsize < limit) {
+		result = TB375FC_PID1_LOG_BAD_PSI_BUF;
+		goto out_spin;
+	}
+	if (oops_cxt.phys_addr != 0x48090000) {
+		result = TB375FC_PID1_LOG_BAD_PHYS_ADDR;
+		goto out_spin;
+	}
+	if (oops_cxt.size != 0xe0000) {
+		result = TB375FC_PID1_LOG_BAD_MEM_SIZE;
+		goto out_spin;
+	}
+	if (oops_cxt.memtype > 1) {
+		result = TB375FC_PID1_LOG_BAD_MEMTYPE;
+		goto out_spin;
+	}
+	prz = oops_cxt.dprzs[0];
+	if (!prz) {
+		result = TB375FC_PID1_LOG_NO_ZONE;
+		goto out_spin;
+	}
+	if (prz->paddr != oops_cxt.phys_addr) {
+		result = TB375FC_PID1_LOG_BAD_ZONE_PADDR;
+		goto out_spin;
+	}
+	if (prz->buffer_size < limit) {
+		result = TB375FC_PID1_LOG_ZONE_TOO_SMALL;
+		goto out_spin;
+	}
+	if (prz->ecc_info.ecc_size) {
+		result = TB375FC_PID1_LOG_ECC_ENABLED;
+		goto out_spin;
+	}
+
+	/* Stock ramoops accepts this uncompressed text record in slot zero. */
+	if (heartbeat)
+		head = scnprintf(psi->buf, limit,
+				 RAMOOPS_KERNMSG_HDR "0.000000-D\n"
+				 "TB375FC_HB %012llx count=%u jiffies=%lu\n",
+				 TB375FC_PID1_CAPTURE_NONCE, count, jiffies);
+	else if (fault)
+		head = scnprintf(psi->buf, limit,
+				 RAMOOPS_KERNMSG_HDR "0.000000-D\n"
+				 "TB375FC_FAULT %012llx pc=%016llx lr=%016llx sp=%016llx pstate=%016llx err=%ld\n",
+				 TB375FC_PID1_CAPTURE_NONCE, pc, lr, sp, pstate, err);
+	else
+		head = scnprintf(psi->buf, limit,
+				 RAMOOPS_KERNMSG_HDR "0.000000-D\n"
+				 "TB375FC_PID1 %012llx status=0x%08x\n",
+				 TB375FC_PID1_CAPTURE_NONCE, status);
+	kmsg_dump_rewind(&iter);
+	if (!kmsg_dump_get_buffer(&iter, true, psi->buf + head, limit - head, &len))
+		len = 0;
+	persistent_ram_zap(prz);
+	persistent_ram_write(prz, psi->buf, head + len);
+	result = len ? TB375FC_PID1_LOG_WRITTEN : TB375FC_PID1_LOG_EMPTY;
+
+out_spin:
+	raw_spin_unlock_irqrestore(&psi->buf_lock, flags);
+out_mutex:
+	mutex_unlock(&psi->read_mutex);
+	return result;
+}
+
+u32 ramoops_tb375fc_pid1_snapshot(u32 status)
+{
+	WRITE_ONCE(tb375fc_pid1_capture_started, true);
+	cancel_delayed_work(&tb375fc_reboot_work);
+	return tb375fc_snapshot_common(status, false, 0, false, 0, 0, 0, 0, 0);
+}
+
+u32 ramoops_tb375fc_fault_snapshot(u64 pc, u64 lr, u64 sp, u64 pstate, long err)
+{
+	WRITE_ONCE(tb375fc_pid1_capture_started, true);
+	cancel_delayed_work(&tb375fc_reboot_work);
+	cancel_delayed_work(&tb375fc_hb_work);
+	return tb375fc_snapshot_common(0, false, 0, true, pc, lr, sp, pstate, err);
+}
+
+static unsigned int tb375fc_hb_count;
+
+static void tb375fc_hb_work_func(struct work_struct *work)
+{
+	if (READ_ONCE(tb375fc_pid1_capture_started))
+		return;
+	tb375fc_hb_count++;
+	tb375fc_snapshot_common(0, true, tb375fc_hb_count, false, 0, 0, 0, 0, 0);
+	if (!READ_ONCE(tb375fc_pid1_capture_started))
+		schedule_delayed_work(&tb375fc_hb_work, msecs_to_jiffies(3000));
+}
+
+static void tb375fc_reboot_work_func(struct work_struct *work)
+{
+	if (READ_ONCE(tb375fc_pid1_capture_started))
+		return;
+	pr_info("TB375FC reboot probe firing\n");
+	kernel_restart(NULL);
+}
+
+static int __init tb375fc_hb_init(void)
+{
+	INIT_DELAYED_WORK(&tb375fc_hb_work, tb375fc_hb_work_func);
+	INIT_DELAYED_WORK(&tb375fc_reboot_work, tb375fc_reboot_work_func);
+	schedule_delayed_work(&tb375fc_hb_work, msecs_to_jiffies(1000));
+	schedule_delayed_work(&tb375fc_reboot_work, msecs_to_jiffies(5000));
+	return 0;
+}
+late_initcall(tb375fc_hb_init);
+#endif
 
 static void ramoops_free_przs(struct ramoops_context *cxt)
 {

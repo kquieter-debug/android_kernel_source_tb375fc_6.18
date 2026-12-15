@@ -29,6 +29,7 @@
 #include <linux/kasan.h>
 #include <linux/ubsan.h>
 #include <linux/cfi.h>
+#include <linux/pstore.h>
 
 #include <asm/atomic.h>
 #include <asm/bug.h>
@@ -211,11 +212,17 @@ void die(const char *str, struct pt_regs *regs, long err)
 	unsigned long flags;
 
 	/*
-	 * TB375FC 诊断（2026-11-14）：把原始故障 PC 写入 SP_EL0 后在本函数内停驻，
-	 * 从而不进入 die_lock/printk（避免嵌套异常时在锁上自旋）。
-	 * TF-A dump 的 pc 指向本停驻点即表示"故障通道"，sp_el0 为故障 PC。
+	 * TB375FC 诊断：先把故障寄存器与 printk 尾部写入 ramoops 槽 0，再把原始
+	 * 故障 PC 写入 SP_EL0 后在本函数内停驻，避免进入 die_lock/printk。
 	 */
-	if (regs)
+	if (regs) {
+#ifdef CONFIG_TB375FC_PID1_CAPTURE
+		ramoops_tb375fc_fault_snapshot(regs->pc,
+					       regs->regs[30],
+					       regs->sp,
+					       regs->pstate,
+					       err);
+#endif
 		asm volatile(
 			"msr	sp_el0, %0\n"
 			"msr	daifset, #0xf\n"
@@ -223,6 +230,7 @@ void die(const char *str, struct pt_regs *regs, long err)
 			"b	1b\n"
 			:: "r"((unsigned long)regs->pc)
 			: "memory");
+	}
 
 	raw_spin_lock_irqsave(&die_lock, flags);
 
