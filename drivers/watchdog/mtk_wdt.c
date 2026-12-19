@@ -365,6 +365,8 @@ static irqreturn_t mtk_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
 
+	pr_emerg("mediatek watchdog pretimeout: timeout=%u pretimeout=%u\n",
+		 wdd->timeout, wdd->pretimeout);
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
