@@ -16,14 +16,15 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
-#include <linux/workqueue.h>
-#include <linux/jiffies.h>
-#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/compiler.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/kobject.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
+#include <linux/sysfs.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -102,6 +103,7 @@ struct ramoops_context {
 	struct persistent_ram_ecc_info ecc_info;
 	unsigned int max_dump_cnt;
 	unsigned int dump_write_cnt;
+	bool append_only;
 	/* _read_cnt need clear on ramoops_pstore_open */
 	unsigned int dump_read_cnt;
 	unsigned int console_read_cnt;
@@ -321,6 +323,7 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 	struct ramoops_context *cxt = record->psi->data;
 	struct persistent_ram_zone *prz;
 	size_t size, hlen;
+	unsigned int i, slot;
 
 	if (record->type == PSTORE_TYPE_CONSOLE) {
 		if (!cxt->cprz)
@@ -372,8 +375,24 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 
 	if (!cxt->dprzs)
 		return -ENOSPC;
-
-	prz = cxt->dprzs[cxt->dump_write_cnt];
+	if (!cxt->max_dump_cnt)
+		return -ENOSPC;
+	if (cxt->append_only) {
+		for (i = 0; i < cxt->max_dump_cnt; i++) {
+			slot = (cxt->dump_write_cnt + i) % cxt->max_dump_cnt;
+			prz = cxt->dprzs[slot];
+			if (prz && !persistent_ram_used_size(prz))
+				break;
+		}
+		if (i == cxt->max_dump_cnt) {
+			pr_err("append-only dmesg slots full; preserving existing records\n");
+			return -ENOSPC;
+		}
+		cxt->dump_write_cnt = (slot + 1) % cxt->max_dump_cnt;
+	} else {
+		slot = cxt->dump_write_cnt % cxt->max_dump_cnt;
+		prz = cxt->dprzs[slot];
+	}
 
 	/*
 	 * Since this is a new crash dump, we need to reset the buffer in
@@ -396,7 +415,9 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 		size = prz->buffer_size - hlen;
 	persistent_ram_write(prz, record->buf, size);
 
-	cxt->dump_write_cnt = (cxt->dump_write_cnt + 1) % cxt->max_dump_cnt;
+	if (!cxt->append_only)
+		cxt->dump_write_cnt = (cxt->dump_write_cnt + 1) %
+				      cxt->max_dump_cnt;
 
 	return 0;
 }
@@ -458,146 +479,6 @@ static struct ramoops_context oops_cxt = {
 		.erase	= ramoops_pstore_erase,
 	},
 };
-
-#ifdef CONFIG_TB375FC_PID1_CAPTURE
-static bool tb375fc_pid1_capture_started;
-static struct delayed_work tb375fc_reboot_work;
-static struct delayed_work tb375fc_hb_work;
-
-static u32 tb375fc_snapshot_common(u32 status, bool heartbeat, u32 count,
-				   bool fault, u64 pc, u64 lr, u64 sp,
-				   u64 pstate, long err)
-{
-	struct pstore_info *psi = &oops_cxt.pstore;
-	struct kmsg_dump_iter iter;
-	struct persistent_ram_zone *prz;
-	unsigned long flags;
-	size_t len, head;
-	u32 result;
-	/* Leave room for the 12-byte PRZ header of the stock 4 KiB reader. */
-	const size_t limit = 4096 - 32;
-
-	if (!READ_ONCE(ramoops_registered))
-		return TB375FC_PID1_LOG_NOT_REGISTERED;
-	if (!mutex_trylock(&psi->read_mutex))
-		return TB375FC_PID1_LOG_READ_MUTEX_BUSY;
-	if (!raw_spin_trylock_irqsave(&psi->buf_lock, flags)) {
-		result = TB375FC_PID1_LOG_BUF_LOCK_BUSY;
-		goto out_mutex;
-	}
-	if (!oops_cxt.dprzs || !oops_cxt.max_dump_cnt) {
-		result = TB375FC_PID1_LOG_NO_DMESG;
-		goto out_spin;
-	}
-	if (!psi->buf || psi->bufsize < limit) {
-		result = TB375FC_PID1_LOG_BAD_PSI_BUF;
-		goto out_spin;
-	}
-	if (oops_cxt.phys_addr != 0x48090000) {
-		result = TB375FC_PID1_LOG_BAD_PHYS_ADDR;
-		goto out_spin;
-	}
-	if (oops_cxt.size != 0xe0000) {
-		result = TB375FC_PID1_LOG_BAD_MEM_SIZE;
-		goto out_spin;
-	}
-	if (oops_cxt.memtype > 1) {
-		result = TB375FC_PID1_LOG_BAD_MEMTYPE;
-		goto out_spin;
-	}
-	prz = oops_cxt.dprzs[0];
-	if (!prz) {
-		result = TB375FC_PID1_LOG_NO_ZONE;
-		goto out_spin;
-	}
-	if (prz->paddr != oops_cxt.phys_addr) {
-		result = TB375FC_PID1_LOG_BAD_ZONE_PADDR;
-		goto out_spin;
-	}
-	if (prz->buffer_size < limit) {
-		result = TB375FC_PID1_LOG_ZONE_TOO_SMALL;
-		goto out_spin;
-	}
-	if (prz->ecc_info.ecc_size) {
-		result = TB375FC_PID1_LOG_ECC_ENABLED;
-		goto out_spin;
-	}
-
-	/* Stock ramoops accepts this uncompressed text record in slot zero. */
-	if (heartbeat)
-		head = scnprintf(psi->buf, limit,
-				 RAMOOPS_KERNMSG_HDR "0.000000-D\n"
-				 "TB375FC_HB %012llx count=%u jiffies=%lu\n",
-				 TB375FC_PID1_CAPTURE_NONCE, count, jiffies);
-	else if (fault)
-		head = scnprintf(psi->buf, limit,
-				 RAMOOPS_KERNMSG_HDR "0.000000-D\n"
-				 "TB375FC_FAULT %012llx pc=%016llx lr=%016llx sp=%016llx pstate=%016llx err=%ld\n",
-				 TB375FC_PID1_CAPTURE_NONCE, pc, lr, sp, pstate, err);
-	else
-		head = scnprintf(psi->buf, limit,
-				 RAMOOPS_KERNMSG_HDR "0.000000-D\n"
-				 "TB375FC_PID1 %012llx status=0x%08x\n",
-				 TB375FC_PID1_CAPTURE_NONCE, status);
-	kmsg_dump_rewind(&iter);
-	if (!kmsg_dump_get_buffer(&iter, true, psi->buf + head, limit - head, &len))
-		len = 0;
-	persistent_ram_zap(prz);
-	persistent_ram_write(prz, psi->buf, head + len);
-	result = len ? TB375FC_PID1_LOG_WRITTEN : TB375FC_PID1_LOG_EMPTY;
-
-out_spin:
-	raw_spin_unlock_irqrestore(&psi->buf_lock, flags);
-out_mutex:
-	mutex_unlock(&psi->read_mutex);
-	return result;
-}
-
-u32 ramoops_tb375fc_pid1_snapshot(u32 status)
-{
-	WRITE_ONCE(tb375fc_pid1_capture_started, true);
-	cancel_delayed_work(&tb375fc_reboot_work);
-	return tb375fc_snapshot_common(status, false, 0, false, 0, 0, 0, 0, 0);
-}
-
-u32 ramoops_tb375fc_fault_snapshot(u64 pc, u64 lr, u64 sp, u64 pstate, long err)
-{
-	WRITE_ONCE(tb375fc_pid1_capture_started, true);
-	cancel_delayed_work(&tb375fc_reboot_work);
-	cancel_delayed_work(&tb375fc_hb_work);
-	return tb375fc_snapshot_common(0, false, 0, true, pc, lr, sp, pstate, err);
-}
-
-static unsigned int tb375fc_hb_count;
-
-static void tb375fc_hb_work_func(struct work_struct *work)
-{
-	if (READ_ONCE(tb375fc_pid1_capture_started))
-		return;
-	tb375fc_hb_count++;
-	tb375fc_snapshot_common(0, true, tb375fc_hb_count, false, 0, 0, 0, 0, 0);
-	if (!READ_ONCE(tb375fc_pid1_capture_started))
-		schedule_delayed_work(&tb375fc_hb_work, msecs_to_jiffies(3000));
-}
-
-static void tb375fc_reboot_work_func(struct work_struct *work)
-{
-	if (READ_ONCE(tb375fc_pid1_capture_started))
-		return;
-	pr_info("TB375FC reboot probe firing\n");
-	kernel_restart(NULL);
-}
-
-static int __init tb375fc_hb_init(void)
-{
-	INIT_DELAYED_WORK(&tb375fc_hb_work, tb375fc_hb_work_func);
-	INIT_DELAYED_WORK(&tb375fc_reboot_work, tb375fc_reboot_work_func);
-	schedule_delayed_work(&tb375fc_hb_work, msecs_to_jiffies(1000));
-	schedule_delayed_work(&tb375fc_reboot_work, msecs_to_jiffies(5000));
-	return 0;
-}
-late_initcall(tb375fc_hb_init);
-#endif
 
 static void ramoops_free_przs(struct ramoops_context *cxt)
 {
@@ -872,6 +753,8 @@ static int ramoops_register(struct device *dev,
 	struct ramoops_context *cxt = &oops_cxt;
 	size_t dump_mem_sz;
 	phys_addr_t paddr;
+	phys_addr_t end;
+	unsigned int i;
 	int err = -EINVAL;
 
 	/*
@@ -906,6 +789,22 @@ static int ramoops_register(struct device *dev,
 		pdata->ftrace_size = rounddown_pow_of_two(pdata->ftrace_size);
 	if (pdata->pmsg_size && !is_power_of_2(pdata->pmsg_size))
 		pdata->pmsg_size = rounddown_pow_of_two(pdata->pmsg_size);
+	if (check_add_overflow(pdata->mem_address,
+			       (phys_addr_t)pdata->mem_size, &end)) {
+		pr_err("ramoops physical range overflows\n");
+		err = -EINVAL;
+		goto fail_out;
+	}
+	pr_debug("ramoops physical range ends at 0x%llx\n",
+		 (unsigned long long)end);
+	if (pdata->console_size > pdata->mem_size ||
+	    pdata->ftrace_size > pdata->mem_size - pdata->console_size ||
+	    pdata->pmsg_size > pdata->mem_size - pdata->console_size -
+						  pdata->ftrace_size) {
+		pr_err("ramoops areas exceed reserved memory size\n");
+		err = -EINVAL;
+		goto fail_out;
+	}
 
 	cxt->size = pdata->mem_size;
 	cxt->phys_addr = pdata->mem_address;
@@ -926,6 +825,20 @@ static int ramoops_register(struct device *dev,
 				&cxt->max_dump_cnt, 0, 0);
 	if (err)
 		goto fail_init;
+
+	cxt->append_only = IS_ENABLED(CONFIG_TB375FC_PSTORE_APPEND);
+	cxt->dump_write_cnt = 0;
+	if (cxt->append_only && cxt->max_dump_cnt) {
+		for (i = 0; i < cxt->max_dump_cnt; i++) {
+			if (cxt->dprzs[i] &&
+			    !persistent_ram_used_size(cxt->dprzs[i]))
+				break;
+		}
+		cxt->dump_write_cnt = i;
+		if (i == cxt->max_dump_cnt)
+			pr_err("all %u append-only dmesg slots are occupied\n",
+			       cxt->max_dump_cnt);
+	}
 
 	err = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,
 			       cxt->console_size, 0);
@@ -1001,9 +914,29 @@ static int ramoops_register(struct device *dev,
 	ramoops_pmsg_size = pdata->pmsg_size;
 	ramoops_ftrace_size = pdata->ftrace_size;
 
-	pr_info("using 0x%lx@0x%llx, ecc: %d\n",
-		cxt->size, (unsigned long long)cxt->phys_addr,
-		cxt->ecc_info.ecc_size);
+	if (cxt->append_only) {
+		pr_info("TB375FC ramoops: base=0x%llx end=0x%llx size=0x%lx "
+			"record=0x%zx "
+			"dmesg_slots=%u console=0x%zx ftrace=0x%zx pmsg=0x%zx "
+			"ecc=%d next_slot=%u\n",
+			(unsigned long long)cxt->phys_addr,
+			(unsigned long long)end, cxt->size,
+			cxt->record_size, cxt->max_dump_cnt, cxt->console_size,
+			cxt->ftrace_size, cxt->pmsg_size,
+			cxt->ecc_info.ecc_size, cxt->dump_write_cnt);
+		for (i = 0; i < cxt->max_dump_cnt; i++) {
+			struct persistent_ram_zone *prz = cxt->dprzs[i];
+
+			pr_info("TB375FC ramoops: dmesg[%u]=0x%llx+0x%zx "
+				"used_size=0x%zx\n", i,
+				(unsigned long long)prz->paddr, prz->size,
+				persistent_ram_used_size(prz));
+		}
+	} else {
+		pr_info("using 0x%lx@0x%llx, ecc: %d\n",
+			cxt->size, (unsigned long long)cxt->phys_addr,
+			cxt->ecc_info.ecc_size);
+	}
 
 	return 0;
 
@@ -1099,10 +1032,106 @@ static void __init ramoops_fill_pdata(struct ramoops_platform_data *pdata)
 	pdata->ecc_info.ecc_size = ramoops_ecc == 1 ? 16 : ramoops_ecc;
 }
 
+#if IS_ENABLED(CONFIG_TB375FC_PSTORE_APPEND)
+#define TB375FC_EVIDENCE_BASE 0x48090000ULL
+#define TB375FC_EVIDENCE_SIZE 0xe0000
+
+static bool tb375fc_evidence_only;
+static void *tb375fc_evidence;
+
+static int __init tb375fc_evidence_setup(char *value)
+{
+	return kstrtobool(value, &tb375fc_evidence_only);
+}
+early_param("tb375fc.ramoops_evidence_only", tb375fc_evidence_setup);
+
+static bool __init tb375fc_evidence_reserved(void)
+{
+	struct device_node *root = of_find_node_by_path("/reserved-memory");
+	struct device_node *node;
+	unsigned int matches = 0;
+
+	if (!root)
+		return false;
+	for_each_available_child_of_node(root, node) {
+		struct reserved_mem *rmem;
+
+		if (!of_device_is_compatible(node, "mediatek,pstore") ||
+		    !of_property_read_bool(node, "no-map"))
+			continue;
+		rmem = of_reserved_mem_lookup(node);
+		if (rmem && rmem->base == TB375FC_EVIDENCE_BASE &&
+		    rmem->size == TB375FC_EVIDENCE_SIZE)
+			matches++;
+	}
+	of_node_put(root);
+	return matches == 1;
+}
+
+static void __init tb375fc_capture_evidence(void)
+{
+	void __iomem *mapping;
+	void *snapshot;
+
+	if (mem_address != TB375FC_EVIDENCE_BASE ||
+	    mem_size != TB375FC_EVIDENCE_SIZE || !tb375fc_evidence_reserved()) {
+		pr_err("TB375FC evidence: no matching reserved pstore region\n");
+		return;
+	}
+	snapshot = kvmalloc(TB375FC_EVIDENCE_SIZE, GFP_KERNEL);
+	if (!snapshot)
+		return;
+	mapping = ioremap_wc(TB375FC_EVIDENCE_BASE, TB375FC_EVIDENCE_SIZE);
+	if (!mapping) {
+		kvfree(snapshot);
+		pr_err("TB375FC evidence: cannot map reserved pstore region\n");
+		return;
+	}
+	memcpy_fromio(snapshot, mapping, TB375FC_EVIDENCE_SIZE);
+	iounmap(mapping);
+	tb375fc_evidence = snapshot;
+}
+
+static ssize_t tb375fc_ramoops_raw_read(struct file *file, struct kobject *kobj,
+				      const struct bin_attribute *attr,
+				      char *buf, loff_t off, size_t count)
+{
+	return memory_read_from_buffer(buf, count, &off, tb375fc_evidence,
+				       TB375FC_EVIDENCE_SIZE);
+}
+
+static const struct bin_attribute tb375fc_ramoops_raw = {
+	.attr = { .name = "tb375fc_ramoops_raw", .mode = 0400 },
+	.size = TB375FC_EVIDENCE_SIZE,
+	.read = tb375fc_ramoops_raw_read,
+};
+
+static int __init tb375fc_publish_evidence(void)
+{
+	int ret;
+
+	if (!tb375fc_evidence)
+		return 0;
+	ret = sysfs_create_bin_file(kernel_kobj, &tb375fc_ramoops_raw);
+	if (ret) {
+		kvfree(tb375fc_evidence);
+		tb375fc_evidence = NULL;
+	}
+	return ret;
+}
+late_initcall(tb375fc_publish_evidence);
+#endif
+
 void __init ramoops_early_init(void)
 {
 	struct ramoops_platform_data pdata;
 
+#if IS_ENABLED(CONFIG_TB375FC_PSTORE_APPEND)
+	if (tb375fc_evidence_only) {
+		tb375fc_capture_evidence();
+		return;
+	}
+#endif
 	/*
 	 * Register ramoops right after console_init() so pstore console
 	 * receives all buffered early printk output and keeps recording even
@@ -1166,6 +1195,11 @@ static int __init ramoops_init(void)
 {
 	int ret;
 
+#if IS_ENABLED(CONFIG_TB375FC_PSTORE_APPEND)
+	/* Never normalize or overwrite evidence, even if capture failed. */
+	if (tb375fc_evidence_only)
+		return 0;
+#endif
 	if (ramoops_registered)
 		return 0;
 

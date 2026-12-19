@@ -3879,8 +3879,8 @@ _TB375FC_DIAG_CPIO = "//device/tb375fc:diag_generated/tb375fc_diag_payload.cpio"
 _TB375FC_DIAG_PAYLOAD_CONFIG = "//device/tb375fc:tb375fc_diag_payload.config"
 
 filegroup(
-    name = "tb375fc_pid1_capture_config",
-    srcs = ["arch/arm64/configs/tb375fc_pid1_capture.config"],
+    name = "tb375fc_pstore_append_config",
+    srcs = ["arch/arm64/configs/tb375fc_pstore_append.config"],
     visibility = ["//visibility:public"],
 )
 

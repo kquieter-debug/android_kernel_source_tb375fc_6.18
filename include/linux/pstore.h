@@ -210,30 +210,6 @@ struct pstore_info {
 extern int pstore_register(struct pstore_info *);
 extern void pstore_unregister(struct pstore_info *);
 
-#ifdef CONFIG_TB375FC_PID1_CAPTURE
-#define TB375FC_PID1_CAPTURE_NONCE 0x2f4a91c73b5eULL
-/* Parked x30: bits 47:0 carry the build nonce, bits 63:48 the log result. */
-#define TB375FC_PID1_LR_RESULT_SHIFT 48
-enum tb375fc_pid1_log_result {
-	TB375FC_PID1_LOG_WRITTEN = 0,
-	TB375FC_PID1_LOG_EMPTY = 1,
-	TB375FC_PID1_LOG_NOT_REGISTERED = 2,
-	TB375FC_PID1_LOG_READ_MUTEX_BUSY = 3,
-	TB375FC_PID1_LOG_BUF_LOCK_BUSY = 4,
-	TB375FC_PID1_LOG_NO_DMESG = 5,
-	TB375FC_PID1_LOG_BAD_PSI_BUF = 6,
-	TB375FC_PID1_LOG_BAD_PHYS_ADDR = 7,
-	TB375FC_PID1_LOG_BAD_MEM_SIZE = 8,
-	TB375FC_PID1_LOG_BAD_MEMTYPE = 9,
-	TB375FC_PID1_LOG_NO_ZONE = 10,
-	TB375FC_PID1_LOG_BAD_ZONE_PADDR = 11,
-	TB375FC_PID1_LOG_ZONE_TOO_SMALL = 12,
-	TB375FC_PID1_LOG_ECC_ENABLED = 13,
-};
-u32 ramoops_tb375fc_pid1_snapshot(u32 status);
-u32 ramoops_tb375fc_fault_snapshot(u64 pc, u64 lr, u64 sp, u64 pstate, long err);
-#endif
-
 struct pstore_ftrace_record {
 	unsigned long ip;
 	unsigned long parent_ip;

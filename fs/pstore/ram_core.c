@@ -44,6 +44,11 @@ static inline size_t buffer_size(struct persistent_ram_zone *prz)
 	return atomic_read(&prz->buffer->size);
 }
 
+size_t persistent_ram_used_size(struct persistent_ram_zone *prz)
+{
+	return buffer_size(prz);
+}
+
 static inline size_t buffer_start(struct persistent_ram_zone *prz)
 {
 	return atomic_read(&prz->buffer->start);

@@ -81,13 +81,15 @@ config PSTORE_RAM
 
 	  For more information, see Documentation/admin-guide/ramoops.rst.
 
-config TB375FC_PID1_CAPTURE
-	bool "TB375FC diagnostic PID 1 exit capture"
+config TB375FC_PSTORE_APPEND
+	bool "TB375FC append-only ramoops records"
 	depends on ARM64 && PRINTK && PSTORE_RAM=y
 	help
-	  Store a short printk tail in ramoops when global init exits, then
-	  park the exiting CPU with the wait status for TF-A watchdog capture.
-	  Enable only for a dedicated TB375FC diagnostic boot.
+	  Preserve existing ramoops dmesg records across warm reboots by writing
+	  each new oops/panic record to the first empty record slot. Do not wrap
+	  and overwrite older records when all slots are occupied. This is useful
+	  for a dedicated TB375FC diagnostic boot and requires the next kernel to
+	  use a compatible ramoops memory layout.
 
 config PSTORE_ZONE
 	tristate

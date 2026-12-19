@@ -71,7 +71,6 @@
 #include <linux/unwind_deferred.h>
 #include <linux/uaccess.h>
 #include <linux/pidfs.h>
-#include <linux/pstore.h>
 
 #include <uapi/linux/wait.h>
 
@@ -904,28 +903,6 @@ static void synchronize_group_exit(struct task_struct *tsk, long code)
 		coredump_task_exit(tsk, core_state);
 }
 
-#ifdef CONFIG_TB375FC_PID1_CAPTURE
-static __noreturn noinline void tb375fc_pid1_capture(u32 status)
-{
-	u64 payload = (0x50494431ULL << 32) | status;
-	u32 result = ramoops_tb375fc_pid1_snapshot(status);
-	u64 lr = ((u64)result << TB375FC_PID1_LR_RESULT_SHIFT) |
-		 TB375FC_PID1_CAPTURE_NONCE;
-
-	/* Preserve the live EL1 stack, and never return with SP_EL0 changed. */
-	asm volatile(
-		"msr daifset, #0xf\n"
-		"msr sp_el0, %0\n"
-		"mov x30, %1\n"
-		"dsb sy\n"
-		".globl tb375fc_pid1_capture_park\n"
-		"tb375fc_pid1_capture_park: b tb375fc_pid1_capture_park\n"
-		:: "r" (payload), "r" (lr)
-		: "x30", "memory");
-	unreachable();
-}
-#endif
-
 void __noreturn do_exit(long code)
 {
 	struct task_struct *tsk = current;
@@ -964,9 +941,6 @@ void __noreturn do_exit(long code)
 		if (unlikely(is_global_init(tsk))) {
 			int status = tsk->signal->group_exit_code ?: (int)code;
 
-#ifdef CONFIG_TB375FC_PID1_CAPTURE
-			tb375fc_pid1_capture((u32)status);
-#endif
 			panic("Attempted to kill init! exitcode=0x%08x\n", status);
 		}
 
