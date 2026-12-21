@@ -24,7 +24,9 @@ The diagnostic 6.18 kernel must keep the normal exception path intact:
 
 Do not add a second ad-hoc write to ``dprzs[0]``. Such a write competes with
 the pstore dumper and can erase the standard record. Do not park the faulting
-CPU before ``__die()``, ``oops_exit()``, or ``vpanic()``.
+CPU before ``__die()``, ``oops_exit()``, or ``vpanic()``. The one exception is
+the stock-readable log tail described below, which writes two fixed 4 KiB
+ranges of ``dprzs[0]`` and runs after the pstore dumper.
 
 Diagnostic builds can enable ``CONFIG_TB375FC_PSTORE_APPEND``. At ramoops
 registration it scans the dmesg persistent-RAM zones and selects the first
@@ -39,6 +41,81 @@ This is a bounded journal, not an unlimited store. A single oops followed by
 ``oops=panic`` may consume separate Oops and Panic records. Export records
 before the slots fill. Removing a pstore file erases that individual RAM
 record; do so only after the host has archived and verified it.
+
+Recovery pre-probe snapshot
+---------------------------
+
+With ``tb375fc.ramoops_evidence_only=1``, the early ramoops path copies the
+exact ``0x48090000/0xe0000`` reserved range to a read-only kernel buffer before
+ramoops probe can normalize it. Auto mode, selected with
+``tb375fc.ramoops_evidence_only=auto``, does this only when the saved kernel
+command line contains ``androidboot.mode=fastboot``, ``fastbootd``, or
+``recovery`` (the same values are also accepted with ``androidboot.bootmode``).
+When selected, it skips both early and late ramoops registration. Normal boot
+continues through regular ramoops registration and kmsg-tail operation.
+
+The board LK must be verified to pass those mode values to Linux before using
+auto mode for a recovery handoff. If no supported token is present, auto mode
+logs that it was not selected and standard ramoops registration continues.
+The read-only 917,504-byte snapshot is exported as
+``/sys/kernel/tb375fc_ramoops_raw``; a privileged recovery collector should
+save it before another reboot. QEMU verification does not prove LK mode-token
+propagation or board retention.
+
+Stock-readable log tail
+-----------------------
+
+``CONFIG_TB375FC_KMSG_TAIL`` keeps a copy of the kernel log tail that the
+stock 6.1 kernel can read. The stock kernel splits the persistent RAM into
+31 dmesg zones of 4 KiB and rejects larger ones, so after a rollback neither
+the 0x20000-byte dmesg records nor the console zone of this kernel is
+visible, whether the previous boot ended in an oops or in a hang.
+
+Two stock slots lie inside the first dmesg zone of this kernel. They are
+rewritten through that zone's existing mapping with the stock buffer header
+(``sig`` ``0x43474244``, ``start`` 0, ``size``), so no zone or allocation is
+added:
+
+=========  ========  ===========================================================
+Stock slot  Offset    Content
+=========  ========  ===========================================================
+30         0x1e000   Newest log text, at most 3892 bytes, cut at line
+                     boundaries. Refreshed once per second and at oops or
+                     panic.
+29         0x1d000   The log text immediately before slot 30, or, once an
+                     oops or panic has been dumped, the first bytes of that
+                     crash, from its ``Internal error``, ``Oops``, ``cut
+                     here``, or ``Kernel panic`` line.
+=========  ========  ===========================================================
+
+Each record starts with a standard ramoops header line
+(``====<seconds>.<microseconds>-<D|O|P>\n``), which the stock reader strips,
+followed by one marker line ``TB375FC-KMSG-TAIL <release> write=<n>
+reason=<REFRESH|Oops|Panic> seq=<first>-<last>``, then the log text. The two
+records of one update share the same ``write`` number; after a watchdog reset
+they may come from consecutive updates, in which case their text overlaps.
+
+The option requires a first dmesg zone of at least 0x1f000 bytes and ECC
+disabled. Otherwise it logs why it is disabled and does nothing.
+
+Refresh runs from a pinned, interrupt-safe timer on every CPU, so the slots
+stay fresh as long as any CPU still takes timer interrupts. One update per
+period is made, whichever CPU fires first, and a refresh never replaces a
+dumped crash head. No update ever waits on another one: the lock is retried
+for a bounded number of tries and the update is then dropped, because the
+holder may be a refresh on a CPU that ``panic()`` has already stopped.
+
+The refresh costs one log read per second in interrupt context, on the order
+of the time needed to walk the printk ring buffer. Keep the option enabled
+only while diagnosing boot failures.
+
+A standard dmesg record longer than 0x1d000 bytes covers these two ranges.
+That needs an incompressible log, because records are deflate-compressed by
+default; a compressed one stops well before the slots. The stock-readable
+dumper is registered after the pstore dumper and runs after it, so the two
+records are restored, but the corresponding part of the standard
+``dmesg-ramoops-0`` record is lost. On the stock kernel the records
+appear as ``/sys/fs/pstore/dmesg-ramoops-30`` and ``dmesg-ramoops-29``.
 
 Layout and integrity
 --------------------

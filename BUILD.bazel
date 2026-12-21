@@ -3828,6 +3828,7 @@ _TB375FC_DIAG_CPIO = "//device/tb375fc:diag_generated/tb375fc_diag_payload.cpio"
 _TB375FC_DIAG_PAYLOAD_CONFIG = "//device/tb375fc:tb375fc_diag_payload.config"
 _TB375FC_P1_RPMB = ["//common-modules/mediatek/device/tb375fc:tb375fc_p1_rpmb.config"]
 _TB375FC_PSTORE_APPEND = ":tb375fc_pstore_append_config"
+_TB375FC_KMSG_TAIL = ":tb375fc_kmsg_tail_config"
 
 # QEMU-only, isolated USB loopback; not the board kernel or its module ABI.
 kernel_build(
@@ -3845,6 +3846,12 @@ kernel_build(
 filegroup(
     name = "tb375fc_pstore_append_config",
     srcs = ["arch/arm64/configs/tb375fc_pstore_append.config"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "tb375fc_kmsg_tail_config",
+    srcs = ["arch/arm64/configs/tb375fc_kmsg_tail.config"],
     visibility = ["//visibility:public"],
 )
 
@@ -3881,7 +3888,7 @@ _TB375FC_BSP_POST = [
     )
     for name, rpmb, extra_srcs, extra_fragments in [
         ("kernel_aarch64_tb375fc_vendor", [], [], [_TB375FC_PSTORE_APPEND]),
-        ("kernel_aarch64_tb375fc_p1", _TB375FC_P1_RPMB, [], []),
+        ("kernel_aarch64_tb375fc_p1", _TB375FC_P1_RPMB, [], [_TB375FC_KMSG_TAIL]),
         (
             "kernel_aarch64_tb375fc_p1_diag_seed",
             _TB375FC_P1_RPMB,

@@ -22,23 +22,6 @@
 
 #include "ram_internal.h"
 
-/**
- * struct persistent_ram_buffer - persistent circular RAM buffer
- *
- * @sig: Signature to indicate header (PERSISTENT_RAM_SIG xor PRZ-type value)
- * @start: First valid byte in the buffer.
- * @size: Number of valid bytes in the buffer.
- * @data: The contents of the buffer.
- */
-struct persistent_ram_buffer {
-	uint32_t    sig;
-	atomic_t    start;
-	atomic_t    size;
-	uint8_t     data[];
-};
-
-#define PERSISTENT_RAM_SIG (0x43474244) /* DBGC */
-
 static inline size_t buffer_size(struct persistent_ram_zone *prz)
 {
 	return atomic_read(&prz->buffer->size);

@@ -9,6 +9,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/ctype.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/version.h>
@@ -25,6 +27,12 @@
 #include <linux/mm.h>
 #include <linux/overflow.h>
 #include <linux/sysfs.h>
+#include <linux/cpuhotplug.h>
+#include <linux/ktime.h>
+#include <linux/percpu.h>
+#include <linux/sizes.h>
+#include <linux/timer.h>
+#include <linux/utsname.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -747,6 +755,432 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_TB375FC_KMSG_TAIL)
+/*
+ * TB375FC: keep a copy of the kernel log tail that the stock kernel can
+ * read.
+ *
+ * The stock 6.1 kernel splits the same persistent RAM into 31 dmesg zones
+ * of 4 KiB and rejects larger ones, so none of the 6.18 records is
+ * visible after a rollback. Two of those stock slots lie inside the
+ * first 6.18 dmesg zone and are rewritten with the stock buffer header
+ * format:
+ *
+ *   slot 30  the newest log text, refreshed every second and at oops/panic
+ *   slot 29  the log text just before slot 30, or the first bytes of the
+ *            last oops/panic once one has been dumped
+ *
+ * The slots are written through the existing mapping of dmesg zone 0, so
+ * no zones or allocations are added. An oops dump may cover both slots
+ * with a large dmesg record; this dumper is registered after pstore's
+ * and runs after it, restoring them.
+ */
+#define TB375FC_KMSG_SLOT_SIZE	0x1000
+#define TB375FC_KMSG_TAIL_SLOT	30
+#define TB375FC_KMSG_PREV_SLOT	29
+/* Newest log text searched for the start of the oops. */
+#define TB375FC_KMSG_SCAN_SIZE	SZ_64K
+/* Room for the two header lines at the start of each record. */
+#define TB375FC_KMSG_HDR_SIZE	192
+#define TB375FC_KMSG_RECORD_SIZE	(TB375FC_KMSG_SLOT_SIZE - \
+				 sizeof(struct persistent_ram_buffer))
+#define TB375FC_KMSG_TEXT_SIZE	(TB375FC_KMSG_RECORD_SIZE - \
+				 TB375FC_KMSG_HDR_SIZE)
+#define TB375FC_KMSG_PERIOD	(HZ)
+/* Store reason used by the periodic refresh. */
+#define TB375FC_KMSG_REFRESH	(-1)
+/* A refresh holds the lock for under a millisecond; past this, give up. */
+#define TB375FC_KMSG_LOCK_TRIES	200000
+
+struct tb375fc_kmsg_timer {
+	struct timer_list timer;
+};
+
+static DEFINE_PER_CPU(struct tb375fc_kmsg_timer, tb375fc_kmsg_timers);
+static DEFINE_RAW_SPINLOCK(tb375fc_kmsg_lock);
+/* Log text is staged here; the crash path searches the whole buffer. */
+static char tb375fc_kmsg_text[TB375FC_KMSG_SCAN_SIZE];
+static char tb375fc_kmsg_record[2][TB375FC_KMSG_RECORD_SIZE];
+static struct persistent_ram_buffer *tb375fc_kmsg_tail;
+static struct persistent_ram_buffer *tb375fc_kmsg_prev;
+static enum cpuhp_state tb375fc_kmsg_hp_state;
+static unsigned long tb375fc_kmsg_last_write;
+static unsigned int tb375fc_kmsg_writes;
+/* Set once a crash was dumped; the refresh must not replace that head. */
+static bool tb375fc_kmsg_crash_dumped;
+
+static void tb375fc_kmsg_commit(struct persistent_ram_buffer *buffer,
+				const char *record, size_t len)
+{
+	/*
+	 * The stock reader trusts the header, so the size is published only
+	 * after the data: a reset during the copy leaves an empty record
+	 * instead of one that claims bytes which were never written.
+	 */
+	atomic_set(&buffer->size, 0);
+	memcpy_toio(buffer->data, record, len);
+	WRITE_ONCE(buffer->sig, PERSISTENT_RAM_SIG);
+	atomic_set(&buffer->start, 0);
+	wmb();
+	atomic_set(&buffer->size, len);
+}
+
+/* Start of the newest TB375FC_KMSG_TEXT_SIZE bytes of text[0..@end). */
+static size_t tb375fc_kmsg_align(const char *text, size_t end)
+{
+	const char *nl;
+
+	if (end <= TB375FC_KMSG_TEXT_SIZE)
+		return 0;
+
+	nl = memchr(text + end - TB375FC_KMSG_TEXT_SIZE, '\n',
+		    TB375FC_KMSG_TEXT_SIZE - 1);
+
+	return nl ? nl + 1 - text : end - TB375FC_KMSG_TEXT_SIZE;
+}
+
+/* Last occurrence of @needle in text[0..@len), or NULL. */
+static const char *tb375fc_kmsg_rfind(const char *text, size_t len,
+				      const char *needle)
+{
+	const char *found = NULL;
+	const char *p = text;
+
+	while ((p = strnstr(p, needle, len - (p - text))))
+		found = p++;
+
+	return found;
+}
+
+/*
+ * Offset of the line that starts the last oops or panic in text[0..@len).
+ * Returns false when neither is found.
+ */
+static bool tb375fc_kmsg_crash_start(const char *text, size_t len,
+				     size_t *pos)
+{
+	static const char * const starts[] = {
+		"cut here",		/* printed before BUG and WARNING */
+		"Internal error",
+		"Oops:",
+		"Bad mode",
+		"kernel BUG at",
+		"Unable to handle kernel",
+		"CFI failure",
+	};
+	const char *panic;
+	const char *last = NULL;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(starts); i++) {
+		const char *found = tb375fc_kmsg_rfind(text, len, starts[i]);
+
+		if (found && (!last || found > last))
+			last = found;
+	}
+
+	panic = tb375fc_kmsg_rfind(text, len, "Kernel panic - not syncing");
+
+	/*
+	 * A completed trace followed by a panic belongs to an earlier,
+	 * unrelated warning; the panic is where the crash text starts.
+	 */
+	if (!last || (panic && panic > last &&
+		      tb375fc_kmsg_rfind(last, panic - last, "---[ end trace")))
+		last = panic;
+	if (!last)
+		return false;
+
+	while (last > text && last[-1] != '\n')
+		last--;
+
+	*pos = last - text;
+	return true;
+}
+
+/* One stock-format record: ramoops header line, marker line, log text. */
+static size_t tb375fc_kmsg_build(char *record, const char *name, char type,
+				 const char *why, u64 first_seq, u64 last_seq,
+				 const char *text, size_t text_len)
+{
+	char header[TB375FC_KMSG_HDR_SIZE];
+	struct timespec64 ts = ns_to_timespec64(ktime_get_mono_fast_ns());
+	size_t head;
+
+	head = scnprintf(header, sizeof(header),
+			 RAMOOPS_KERNMSG_HDR "%lld.%06ld-%c\n"
+			 "TB375FC-KMSG-%s %s write=%u reason=%s seq=%llu-%llu\n",
+			 (long long)ts.tv_sec, ts.tv_nsec / NSEC_PER_USEC,
+			 type, name, init_utsname()->release,
+			 tb375fc_kmsg_writes, why,
+			 (unsigned long long)first_seq,
+			 (unsigned long long)last_seq);
+	memcpy(record, header, head);
+	memcpy(record + head, text, text_len);
+
+	return head + text_len;
+}
+
+/*
+ * Take the lock without ever waiting on it: the holder may be a refresh on
+ * a CPU that panic() has already stopped. Bounded by tries rather than by
+ * time because interrupts are off.
+ */
+static bool tb375fc_kmsg_lock_irqsave(unsigned long *flags)
+{
+	unsigned int tries = 0;
+	unsigned long f;
+
+	while (!raw_spin_trylock_irqsave(&tb375fc_kmsg_lock, f)) {
+		if (++tries >= TB375FC_KMSG_LOCK_TRIES)
+			return false;
+		cpu_relax();
+	}
+
+	*flags = f;
+	return true;
+}
+
+/*
+ * Refresh both slots from the kernel log. Returns false when the lock
+ * stayed taken, in which case the slots keep their previous content.
+ *
+ * @reason: a kmsg_dump_reason, or TB375FC_KMSG_REFRESH for the timer
+ */
+static bool tb375fc_kmsg_store(int reason)
+{
+	struct kmsg_dump_iter iter;
+	char *text = tb375fc_kmsg_text;
+	const char *tail, *prev, *why, *name;
+	unsigned long flags;
+	char type;
+	size_t len, tpos, tlen, ppos, plen, cut;
+	u64 first_seq, last_seq;
+	bool ret = false;
+
+	if (!tb375fc_kmsg_lock_irqsave(&flags))
+		return false;
+
+	/* One refresh per period is enough, whichever CPU fires first. */
+	if (!tb375fc_kmsg_tail ||
+	    (reason == TB375FC_KMSG_REFRESH &&
+	     (READ_ONCE(tb375fc_kmsg_crash_dumped) ||
+	      time_before(jiffies, tb375fc_kmsg_last_write +
+				       TB375FC_KMSG_PERIOD))))
+		goto out;
+
+	kmsg_dump_rewind(&iter);
+	/* One past the newest record; kmsg_dump_get_buffer() leaves it. */
+	last_seq = iter.next_seq;
+	if (!kmsg_dump_get_buffer(&iter, true, text,
+				  reason == TB375FC_KMSG_REFRESH ?
+					2 * TB375FC_KMSG_TEXT_SIZE :
+					sizeof(tb375fc_kmsg_text),
+				  &len))
+		len = 0;
+	tb375fc_kmsg_last_write = jiffies;
+	if (!len)
+		goto out;
+
+	/* First record staged in @text. */
+	first_seq = iter.next_seq;
+
+	/* Slot 30 holds the newest text. */
+	tpos = tb375fc_kmsg_align(text, len);
+	tail = text + tpos;
+	tlen = len - tpos;
+
+	/* Slot 29 holds the start of the crash, or else the text before it. */
+	if (reason != TB375FC_KMSG_REFRESH &&
+	    tb375fc_kmsg_crash_start(text, len, &ppos)) {
+		prev = text + ppos;
+		plen = min_t(size_t, TB375FC_KMSG_TEXT_SIZE, len - ppos);
+		/* Keep whole lines when the crash text does not fit. */
+		for (cut = plen; cut && prev[cut - 1] != '\n'; cut--)
+			;
+		if (cut)
+			plen = cut;
+		name = "CRASH";
+	} else {
+		ppos = tb375fc_kmsg_align(text, tpos);
+		prev = text + ppos;
+		plen = tpos - ppos;
+		name = "PREV";
+	}
+
+	if (reason == TB375FC_KMSG_REFRESH) {
+		why = "REFRESH";
+		type = 'D';
+	} else {
+		why = kmsg_dump_reason_str(reason);
+		type = reason == KMSG_DUMP_PANIC ? 'P' :
+		       reason == KMSG_DUMP_OOPS ? 'O' : 'D';
+	}
+
+	tb375fc_kmsg_writes++;
+
+	/*
+	 * Oldest first: a reset between the two leaves text that overlaps
+	 * rather than a gap.
+	 */
+	plen = tb375fc_kmsg_build(tb375fc_kmsg_record[0], name, type, why,
+				  first_seq, last_seq, prev, plen);
+	tb375fc_kmsg_commit(tb375fc_kmsg_prev, tb375fc_kmsg_record[0],
+			    plen);
+	tlen = tb375fc_kmsg_build(tb375fc_kmsg_record[1], "TAIL", type, why,
+				  first_seq, last_seq, tail, tlen);
+	tb375fc_kmsg_commit(tb375fc_kmsg_tail, tb375fc_kmsg_record[1],
+			    tlen);
+
+	if (reason != TB375FC_KMSG_REFRESH)
+		WRITE_ONCE(tb375fc_kmsg_crash_dumped, true);
+	ret = true;
+out:
+	raw_spin_unlock_irqrestore(&tb375fc_kmsg_lock, flags);
+	return ret;
+}
+
+static void tb375fc_kmsg_dump(struct kmsg_dumper *dumper,
+			      struct kmsg_dump_detail *detail)
+{
+	tb375fc_kmsg_store(detail->reason);
+}
+
+static struct kmsg_dumper tb375fc_kmsg_dumper = {
+	.dump = tb375fc_kmsg_dump,
+	.max_reason = KMSG_DUMP_OOPS,
+};
+
+static void tb375fc_kmsg_tick(struct timer_list *timer)
+{
+	struct tb375fc_kmsg_timer *tc = timer_container_of(tc, timer, timer);
+
+	tb375fc_kmsg_store(TB375FC_KMSG_REFRESH);
+	/* Pinned timers stay on this CPU when rearmed from their callback. */
+	mod_timer(&tc->timer, jiffies + TB375FC_KMSG_PERIOD);
+}
+
+static int tb375fc_kmsg_cpu_online(unsigned int cpu)
+{
+	struct timer_list *timer;
+
+	timer = &per_cpu_ptr(&tb375fc_kmsg_timers, cpu)->timer;
+
+	/* A pinned timer stays in its CPU's base across a hotplug cycle. */
+	if (!timer_pending(timer))
+		add_timer_on(timer, cpu);
+
+	return 0;
+}
+
+static void tb375fc_kmsg_init_zones(struct ramoops_context *cxt)
+{
+	struct persistent_ram_zone *prz;
+	size_t tail_off = TB375FC_KMSG_TAIL_SLOT * TB375FC_KMSG_SLOT_SIZE;
+	size_t prev_off = TB375FC_KMSG_PREV_SLOT * TB375FC_KMSG_SLOT_SIZE;
+
+	if (!cxt->dprzs || !cxt->max_dump_cnt)
+		return;
+	prz = cxt->dprzs[0];
+
+	if (!prz || prz->paddr != cxt->phys_addr ||
+	    prz->size < tail_off + TB375FC_KMSG_SLOT_SIZE) {
+		pr_info("TB375FC kmsg tail: disabled, dmesg zone 0 does not cover stock slots %d and %d\n",
+			TB375FC_KMSG_PREV_SLOT, TB375FC_KMSG_TAIL_SLOT);
+		return;
+	}
+	if (cxt->ecc_info.ecc_size) {
+		pr_info("TB375FC kmsg tail: disabled, ECC records are not stock-compatible\n");
+		return;
+	}
+
+	tb375fc_kmsg_tail = prz->vaddr + tail_off;
+	tb375fc_kmsg_prev = prz->vaddr + prev_off;
+
+	pr_info("TB375FC kmsg tail: stock slot %d=0x%llx %d=0x%llx, %zu bytes of log text each\n",
+		TB375FC_KMSG_TAIL_SLOT,
+		(unsigned long long)(cxt->phys_addr + tail_off),
+		TB375FC_KMSG_PREV_SLOT,
+		(unsigned long long)(cxt->phys_addr + prev_off),
+		(size_t)TB375FC_KMSG_TEXT_SIZE);
+}
+
+static void tb375fc_kmsg_start(void)
+{
+	if (!tb375fc_kmsg_tail)
+		return;
+
+	/* Registered after pstore's dumper, so this one runs later and wins. */
+	kmsg_dump_register(&tb375fc_kmsg_dumper);
+
+	/* First record right away: it covers hangs before the timers run. */
+	tb375fc_kmsg_last_write = jiffies - TB375FC_KMSG_PERIOD;
+	tb375fc_kmsg_store(TB375FC_KMSG_REFRESH);
+}
+
+static int __init tb375fc_kmsg_late_init(void)
+{
+	unsigned int cpu;
+	int ret;
+
+	if (!tb375fc_kmsg_tail)
+		return 0;
+
+	for_each_possible_cpu(cpu)
+		timer_setup(&per_cpu_ptr(&tb375fc_kmsg_timers, cpu)->timer,
+			    tb375fc_kmsg_tick, TIMER_IRQSAFE);
+
+	/*
+	 * A timer on every CPU: as long as one CPU still takes timer
+	 * interrupts, the slots stay fresh.
+	 */
+	if (IS_ENABLED(CONFIG_HOTPLUG_CPU)) {
+		ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
+					"pstore/ramoops:tb375fc-kmsg",
+					tb375fc_kmsg_cpu_online, NULL);
+		if (ret >= 0)
+			tb375fc_kmsg_hp_state = ret;
+		else
+			pr_err("TB375FC kmsg tail: hotplug callback registration failed (%d)\n",
+			       ret);
+	} else {
+		ret = -EOPNOTSUPP;
+	}
+
+	/* Without hotplug callbacks, CPUs that come later get no timer. */
+	if (ret < 0)
+		for_each_online_cpu(cpu)
+			tb375fc_kmsg_cpu_online(cpu);
+
+	/* The first record predates the initcalls. */
+	tb375fc_kmsg_last_write = jiffies - TB375FC_KMSG_PERIOD;
+	tb375fc_kmsg_store(TB375FC_KMSG_REFRESH);
+
+	return 0;
+}
+core_initcall(tb375fc_kmsg_late_init);
+
+static void tb375fc_kmsg_stop(void)
+{
+	unsigned long flags;
+	unsigned int cpu;
+
+	if (!tb375fc_kmsg_tail)
+		return;
+
+	if (tb375fc_kmsg_hp_state >= CPUHP_AP_ONLINE_DYN)
+		cpuhp_remove_state(tb375fc_kmsg_hp_state);
+	for_each_possible_cpu(cpu)
+		timer_shutdown(&per_cpu_ptr(&tb375fc_kmsg_timers, cpu)->timer);
+	kmsg_dump_unregister(&tb375fc_kmsg_dumper);
+
+	raw_spin_lock_irqsave(&tb375fc_kmsg_lock, flags);
+	tb375fc_kmsg_tail = NULL;
+	tb375fc_kmsg_prev = NULL;
+	raw_spin_unlock_irqrestore(&tb375fc_kmsg_lock, flags);
+}
+#endif /* CONFIG_TB375FC_KMSG_TAIL */
+
 static int ramoops_register(struct device *dev,
 			    struct ramoops_platform_data *pdata)
 {
@@ -826,6 +1260,10 @@ static int ramoops_register(struct device *dev,
 	if (err)
 		goto fail_init;
 
+#if IS_ENABLED(CONFIG_TB375FC_KMSG_TAIL)
+	tb375fc_kmsg_init_zones(cxt);
+#endif
+
 	cxt->append_only = IS_ENABLED(CONFIG_TB375FC_PSTORE_APPEND);
 	cxt->dump_write_cnt = 0;
 	if (cxt->append_only && cxt->max_dump_cnt) {
@@ -902,6 +1340,10 @@ static int ramoops_register(struct device *dev,
 	}
 	ramoops_registered = true;
 
+#if IS_ENABLED(CONFIG_TB375FC_KMSG_TAIL)
+	tb375fc_kmsg_start();
+#endif
+
 	/*
 	 * Update the module parameter variables as well so they are visible
 	 * through /sys/module/ramoops/parameters/
@@ -973,6 +1415,9 @@ static void ramoops_remove(struct platform_device *pdev)
 {
 	struct ramoops_context *cxt = &oops_cxt;
 
+#if IS_ENABLED(CONFIG_TB375FC_KMSG_TAIL)
+	tb375fc_kmsg_stop();
+#endif
 	pstore_unregister(&cxt->pstore);
 
 	kvfree(cxt->pstore.buf);
@@ -1037,13 +1482,62 @@ static void __init ramoops_fill_pdata(struct ramoops_platform_data *pdata)
 #define TB375FC_EVIDENCE_SIZE 0xe0000
 
 static bool tb375fc_evidence_only;
+static bool tb375fc_evidence_auto;
 static void *tb375fc_evidence;
 
 static int __init tb375fc_evidence_setup(char *value)
 {
+	if (!strcmp(value, "auto")) {
+		tb375fc_evidence_auto = true;
+		return 1;
+	}
 	return kstrtobool(value, &tb375fc_evidence_only);
 }
 early_param("tb375fc.ramoops_evidence_only", tb375fc_evidence_setup);
+
+static bool __init tb375fc_cmdline_has_boot_mode(const char *key,
+						 const char *mode)
+{
+	const char *p = saved_command_line;
+	size_t key_len = strlen(key);
+	size_t mode_len = strlen(mode);
+
+	if (!p)
+		return false;
+	while ((p = strstr(p, key))) {
+		const char *value = p + key_len;
+
+		if ((p == saved_command_line || isspace(p[-1])) &&
+		    !strncmp(value, mode, mode_len) &&
+		    (value[mode_len] == '\0' || isspace(value[mode_len])))
+			return true;
+		p += key_len;
+	}
+	return false;
+}
+
+static bool __init tb375fc_select_evidence_only(void)
+{
+	if (tb375fc_evidence_only)
+		return true;
+	if (!tb375fc_evidence_auto)
+		return false;
+
+	if (tb375fc_cmdline_has_boot_mode("androidboot.mode=", "fastboot") ||
+	    tb375fc_cmdline_has_boot_mode("androidboot.mode=", "fastbootd") ||
+	    tb375fc_cmdline_has_boot_mode("androidboot.mode=", "recovery") ||
+	    tb375fc_cmdline_has_boot_mode("androidboot.bootmode=", "fastboot") ||
+	    tb375fc_cmdline_has_boot_mode("androidboot.bootmode=", "fastbootd") ||
+	    tb375fc_cmdline_has_boot_mode("androidboot.bootmode=", "recovery")) {
+		tb375fc_evidence_only = true;
+		pr_info("TB375FC evidence-only selected by boot mode\n");
+		return true;
+	}
+
+	pr_info("TB375FC evidence-only auto mode not selected; standard ramoops continues\n");
+	tb375fc_evidence_auto = false;
+	return false;
+}
 
 static bool __init tb375fc_evidence_reserved(void)
 {
@@ -1127,7 +1621,7 @@ void __init ramoops_early_init(void)
 	struct ramoops_platform_data pdata;
 
 #if IS_ENABLED(CONFIG_TB375FC_PSTORE_APPEND)
-	if (tb375fc_evidence_only) {
+	if (tb375fc_select_evidence_only()) {
 		tb375fc_capture_evidence();
 		return;
 	}

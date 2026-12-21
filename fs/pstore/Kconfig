@@ -87,9 +87,29 @@ config TB375FC_PSTORE_APPEND
 	help
 	  Preserve existing ramoops dmesg records across warm reboots by writing
 	  each new oops/panic record to the first empty record slot. Do not wrap
-	  and overwrite older records when all slots are occupied. This is useful
-	  for a dedicated TB375FC diagnostic boot and requires the next kernel to
-	  use a compatible ramoops memory layout.
+	  and overwrite older records when all slots are occupied. The
+	  tb375fc.ramoops_evidence_only=1 option snapshots the exact reserved
+	  pstore range before probe and skips ramoops registration. The auto value
+	  selects this mode only when androidboot.mode or androidboot.bootmode is
+	  fastboot, fastbootd or recovery. This is useful for a dedicated TB375FC
+	  diagnostic boot and requires a compatible ramoops memory layout.
+
+config TB375FC_KMSG_TAIL
+	bool "TB375FC stock-readable kernel log tail"
+	depends on ARM64 && PRINTK && PSTORE_RAM=y
+	help
+	  Keep the newest kernel log text in two 4 KiB slots that the stock
+	  TB375FC kernel can read after a rollback. The stock kernel splits the
+	  persistent RAM into 31 dmesg zones of 4 KiB and rejects larger ones,
+	  which hides every record of this kernel.
+
+	  The slots lie inside the first dmesg zone of this kernel, which must
+	  be at least 0x1f000 bytes with ECC disabled, at the offsets of stock
+	  slots 30 and 29. Slot 30 holds the newest log text, refreshed
+	  once per second from a timer on every CPU and again at oops or panic.
+	  Slot 29 holds the log text just before it, or the start of the last
+	  oops or panic. The stock kernel shows them as /sys/fs/pstore/
+	  dmesg-ramoops-30 and dmesg-ramoops-29.
 
 config PSTORE_ZONE
 	tristate
