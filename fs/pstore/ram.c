@@ -33,6 +33,9 @@
 #include <linux/sizes.h>
 #include <linux/timer.h>
 #include <linux/utsname.h>
+#include <linux/file.h>
+#include <linux/crc32.h>
+#include <linux/workqueue.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -778,6 +781,9 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 #define TB375FC_KMSG_SLOT_SIZE	0x1000
 #define TB375FC_KMSG_TAIL_SLOT	30
 #define TB375FC_KMSG_PREV_SLOT	29
+/* LK reserves this region for pstore; use it directly if ramoops never probes. */
+#define TB375FC_KMSG_DIRECT_BASE	0x48090000ULL
+#define TB375FC_KMSG_DIRECT_SIZE	0xe0000
 /* Newest log text searched for the start of the oops. */
 #define TB375FC_KMSG_SCAN_SIZE	SZ_64K
 /* Room for the two header lines at the start of each record. */
@@ -808,6 +814,9 @@ static unsigned long tb375fc_kmsg_last_write;
 static unsigned int tb375fc_kmsg_writes;
 /* Set once a crash was dumped; the refresh must not replace that head. */
 static bool tb375fc_kmsg_crash_dumped;
+/* Direct mapping used when the ramoops backend never registered. */
+static bool tb375fc_kmsg_direct;
+static bool tb375fc_kmsg_dumper_registered;
 
 static void tb375fc_kmsg_commit(struct persistent_ram_buffer *buffer,
 				const char *record, size_t len)
@@ -1111,17 +1120,62 @@ static void tb375fc_kmsg_start(void)
 		return;
 
 	/* Registered after pstore's dumper, so this one runs later and wins. */
-	kmsg_dump_register(&tb375fc_kmsg_dumper);
+	if (!tb375fc_kmsg_dumper_registered) {
+		kmsg_dump_register(&tb375fc_kmsg_dumper);
+		tb375fc_kmsg_dumper_registered = true;
+	}
 
 	/* First record right away: it covers hangs before the timers run. */
 	tb375fc_kmsg_last_write = jiffies - TB375FC_KMSG_PERIOD;
 	tb375fc_kmsg_store(TB375FC_KMSG_REFRESH);
 }
 
+/*
+ * The early ramoops registration can fail or be skipped before the platform
+ * driver probes. Map the bootloader-reserved pstore region directly so the
+ * stock-readable slots still receive the first log and every later panic.
+ */
+static void __init tb375fc_kmsg_direct_start(void)
+{
+	void __iomem *base;
+	size_t tail_off = TB375FC_KMSG_TAIL_SLOT * TB375FC_KMSG_SLOT_SIZE;
+	size_t prev_off = TB375FC_KMSG_PREV_SLOT * TB375FC_KMSG_SLOT_SIZE;
+
+	if (tb375fc_kmsg_tail || tb375fc_kmsg_direct)
+		return;
+
+	base = ioremap_wc(TB375FC_KMSG_DIRECT_BASE, TB375FC_KMSG_DIRECT_SIZE);
+	if (!base) {
+		pr_err("TB375FC kmsg tail: cannot map pstore region for direct capture\n");
+		return;
+	}
+
+	tb375fc_kmsg_tail = (struct persistent_ram_buffer *)(base + tail_off);
+	tb375fc_kmsg_prev = (struct persistent_ram_buffer *)(base + prev_off);
+	tb375fc_kmsg_direct = true;
+
+	pr_info("TB375FC kmsg tail: direct capture at 0x%llx slots %d/%d\n",
+		(unsigned long long)TB375FC_KMSG_DIRECT_BASE,
+		TB375FC_KMSG_PREV_SLOT, TB375FC_KMSG_TAIL_SLOT);
+
+	tb375fc_kmsg_start();
+}
+
+static bool tb375fc_kmsg_direct_active(void)
+{
+	return tb375fc_kmsg_direct;
+}
+
+static void __init tb375fc_blk_start(void);
+static void tb375fc_blk_stop(void);
+
 static int __init tb375fc_kmsg_late_init(void)
 {
 	unsigned int cpu;
 	int ret;
+
+	/* Independent of the RAM slots: always keep a block-partition copy. */
+	tb375fc_blk_start();
 
 	if (!tb375fc_kmsg_tail)
 		return 0;
@@ -1158,12 +1212,19 @@ static int __init tb375fc_kmsg_late_init(void)
 
 	return 0;
 }
-core_initcall(tb375fc_kmsg_late_init);
+/*
+ * Must run after ramoops (or the direct fallback) has set the slot pointers,
+ * and after timers are usable. core_initcall() ran before the postcore
+ * ramoops probe, so use late_initcall().
+ */
+late_initcall(tb375fc_kmsg_late_init);
 
 static void tb375fc_kmsg_stop(void)
 {
 	unsigned long flags;
 	unsigned int cpu;
+
+	tb375fc_blk_stop();
 
 	if (!tb375fc_kmsg_tail)
 		return;
@@ -1172,12 +1233,126 @@ static void tb375fc_kmsg_stop(void)
 		cpuhp_remove_state(tb375fc_kmsg_hp_state);
 	for_each_possible_cpu(cpu)
 		timer_shutdown(&per_cpu_ptr(&tb375fc_kmsg_timers, cpu)->timer);
-	kmsg_dump_unregister(&tb375fc_kmsg_dumper);
+	if (tb375fc_kmsg_dumper_registered) {
+		kmsg_dump_unregister(&tb375fc_kmsg_dumper);
+		tb375fc_kmsg_dumper_registered = false;
+	}
 
 	raw_spin_lock_irqsave(&tb375fc_kmsg_lock, flags);
 	tb375fc_kmsg_tail = NULL;
 	tb375fc_kmsg_prev = NULL;
+	tb375fc_kmsg_direct = false;
 	raw_spin_unlock_irqrestore(&tb375fc_kmsg_lock, flags);
+}
+
+/*
+ * The RAM slots can be wiped by a stock rollback boot before the log is read.
+ * Keep an independent copy on the dedicated "pstore" partition (sdc21,
+ * 272384 bytes, unused by the stock kernel) so a hang or panic survives any
+ * number of reboots.  The writer runs in process context, so normal block
+ * I/O is safe; the stock kernel can read the partition with dd and the
+ * record format is parsed offline.
+ */
+#define TB375FC_BLK_PATH	"/dev/block/by-name/pstore"
+#define TB375FC_BLK_SLOT_SIZE	0x20000
+#define TB375FC_BLK_SLOT_NUM	2
+#define TB375FC_BLK_HDR_SIZE	24
+#define TB375FC_BLK_MAGIC	"TBFCBLK1"
+#define TB375FC_BLK_PERIOD_MS	2000
+
+static struct delayed_work tb375fc_blk_work;
+static struct file *tb375fc_blk_file;
+static char *tb375fc_blk_buf;
+static unsigned int tb375fc_blk_seq;
+static bool tb375fc_blk_started;
+static bool tb375fc_blk_open_warned;
+
+static void tb375fc_blk_dump_once(void)
+{
+	struct kmsg_dump_iter iter;
+	char *text = tb375fc_blk_buf + TB375FC_BLK_HDR_SIZE;
+	size_t text_max = TB375FC_BLK_SLOT_SIZE - TB375FC_BLK_HDR_SIZE;
+	size_t len = 0;
+	loff_t pos;
+	u32 crc;
+	int slot;
+	ssize_t written;
+
+	if (!tb375fc_blk_buf)
+		return;
+
+	if (!tb375fc_blk_file) {
+		tb375fc_blk_file = filp_open(TB375FC_BLK_PATH,
+					     O_WRONLY | O_LARGEFILE, 0);
+		if (IS_ERR(tb375fc_blk_file)) {
+			tb375fc_blk_file = NULL;
+			if (!tb375fc_blk_open_warned) {
+				tb375fc_blk_open_warned = true;
+				pr_info("TB375FC blk log: %s not ready yet\n",
+					TB375FC_BLK_PATH);
+			}
+			return;
+		}
+		pr_info("TB375FC blk log: writing to %s\n", TB375FC_BLK_PATH);
+	}
+
+	kmsg_dump_rewind(&iter);
+	if (!kmsg_dump_get_buffer(&iter, true, text, text_max, &len))
+		len = 0;
+
+	memcpy(tb375fc_blk_buf, TB375FC_BLK_MAGIC, 8);
+	*(__le32 *)(tb375fc_blk_buf + 8) = cpu_to_le32(++tb375fc_blk_seq);
+	*(__le32 *)(tb375fc_blk_buf + 12) = cpu_to_le32((u32)len);
+	crc = crc32(0, text, len);
+	*(__le32 *)(tb375fc_blk_buf + 16) = cpu_to_le32(crc);
+	*(__le32 *)(tb375fc_blk_buf + 20) = cpu_to_le32(0);
+
+	slot = (tb375fc_blk_seq - 1) % TB375FC_BLK_SLOT_NUM;
+	pos = (loff_t)slot * TB375FC_BLK_SLOT_SIZE;
+	written = kernel_write(tb375fc_blk_file, tb375fc_blk_buf,
+			       TB375FC_BLK_HDR_SIZE + len, &pos);
+	if (written < 0)
+		pr_info("TB375FC blk log: write failed (%zd)\n", written);
+	else
+		vfs_fsync(tb375fc_blk_file, 0);
+}
+
+static void tb375fc_blk_worker(struct work_struct *work)
+{
+	tb375fc_blk_dump_once();
+	schedule_delayed_work(&tb375fc_blk_work,
+			      msecs_to_jiffies(TB375FC_BLK_PERIOD_MS));
+}
+
+static void __init tb375fc_blk_start(void)
+{
+	if (tb375fc_blk_started)
+		return;
+
+	tb375fc_blk_buf = kvmalloc(TB375FC_BLK_SLOT_SIZE, GFP_KERNEL);
+	if (!tb375fc_blk_buf) {
+		pr_err("TB375FC blk log: no memory for the record buffer\n");
+		return;
+	}
+
+	INIT_DELAYED_WORK(&tb375fc_blk_work, tb375fc_blk_worker);
+	tb375fc_blk_started = true;
+	schedule_delayed_work(&tb375fc_blk_work, msecs_to_jiffies(1000));
+}
+
+static void tb375fc_blk_stop(void)
+{
+	if (!tb375fc_blk_started)
+		return;
+
+	cancel_delayed_work_sync(&tb375fc_blk_work);
+	if (!IS_ERR_OR_NULL(tb375fc_blk_file)) {
+		filp_close(tb375fc_blk_file, NULL);
+		tb375fc_blk_file = NULL;
+	}
+	kvfree(tb375fc_blk_buf);
+	tb375fc_blk_buf = NULL;
+	tb375fc_blk_started = false;
 }
 #endif /* CONFIG_TB375FC_KMSG_TAIL */
 
@@ -1631,24 +1806,34 @@ void __init ramoops_early_init(void)
 	 * receives all buffered early printk output and keeps recording even
 	 * if boot hangs before the postcore initcall.
 	 */
-	if (ramoops_registered || !mem_size)
-		return;
+	if (!ramoops_registered && mem_size) {
+		pr_info("registering early persistent store\n");
+		ramoops_fill_pdata(&pdata);
+		/*
+		 * This runs after console_init() but before vfs_caches_init(), so
+		 * cdev_map is still NULL.  PSTORE_FLAGS_PMSG would make
+		 * pstore_register() call register_chrdev() -> cdev_add() ->
+		 * kobj_map(NULL), which faults on domain->lock.  Bootloader bootargs
+		 * also override the built-in ramoops.pmsg_size=0, so force the early
+		 * instance to dmesg + console only; the late platform driver path
+		 * still gets the full geometry.
+		 */
+		pdata.pmsg_size = 0;
+		pdata.ftrace_size = 0;
+		if (ramoops_register(NULL, &pdata))
+			pr_err("early persistent store registration failed, deferring to platform driver\n");
+	}
 
-	pr_info("registering early persistent store\n");
-	ramoops_fill_pdata(&pdata);
+#if IS_ENABLED(CONFIG_TB375FC_KMSG_TAIL)
 	/*
-	 * This runs after console_init() but before vfs_caches_init(), so
-	 * cdev_map is still NULL.  PSTORE_FLAGS_PMSG would make
-	 * pstore_register() call register_chrdev() -> cdev_add() ->
-	 * kobj_map(NULL), which faults on domain->lock.  Bootloader bootargs
-	 * also override the built-in ramoops.pmsg_size=0, so force the early
-	 * instance to dmesg + console only; the late platform driver path
-	 * still gets the full geometry.
+	 * If pstore never came up, the stock-readable slots still have to be
+	 * written.  The bootloader-reserved region is fixed, so map it directly
+	 * and let the kmsg dumper capture the first panic even when an early
+	 * initcall fails before the platform driver probes.
 	 */
-	pdata.pmsg_size = 0;
-	pdata.ftrace_size = 0;
-	if (ramoops_register(NULL, &pdata))
-		pr_err("early persistent store registration failed, deferring to platform driver\n");
+	if (!ramoops_registered)
+		tb375fc_kmsg_direct_start();
+#endif
 }
 
 static void __init ramoops_register_dummy(void)
@@ -1696,6 +1881,12 @@ static int __init ramoops_init(void)
 #endif
 	if (ramoops_registered)
 		return 0;
+
+#if IS_ENABLED(CONFIG_TB375FC_KMSG_TAIL)
+	/* The direct capture already owns the fixed region; do not repack it. */
+	if (tb375fc_kmsg_direct_active())
+		return 0;
+#endif
 
 	ramoops_register_dummy();
 	ret = platform_driver_register(&ramoops_driver);
