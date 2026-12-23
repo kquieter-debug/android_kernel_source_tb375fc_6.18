@@ -36,6 +36,9 @@
 #include <linux/file.h>
 #include <linux/crc32.h>
 #include <linux/workqueue.h>
+#include <linux/blkdev.h>
+#include <linux/device/class.h>
+#include <linux/nmi.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -1254,18 +1257,53 @@ static void tb375fc_kmsg_stop(void)
  * record format is parsed offline.
  */
 #define TB375FC_BLK_PATH	"/dev/block/by-name/pstore"
-#define TB375FC_BLK_SLOT_SIZE	0x20000
+/* sysfs reports 272384 512-byte sectors for this partition. */
+#define TB375FC_BLK_BYTES	(272384ULL * 512)
+#define TB375FC_BLK_SLOT_SIZE	0x200000
 #define TB375FC_BLK_SLOT_NUM	2
 #define TB375FC_BLK_HDR_SIZE	24
 #define TB375FC_BLK_MAGIC	"TBFCBLK1"
 #define TB375FC_BLK_PERIOD_MS	2000
+/*
+ * One all-CPU backtrace waits up to 10 s for the targets, so take one only
+ * every fifth tick. The log itself is still written on every tick, which keeps
+ * fresh text even when a backtrace is slow.
+ */
+#define TB375FC_BLK_BT_EVERY	5
 
 static struct delayed_work tb375fc_blk_work;
 static struct file *tb375fc_blk_file;
 static char *tb375fc_blk_buf;
 static unsigned int tb375fc_blk_seq;
+static unsigned int tb375fc_blk_ticks;
 static bool tb375fc_blk_started;
 static bool tb375fc_blk_open_warned;
+
+/*
+ * The by-name links are created by first-stage init, which may already be
+ * stuck when the log is needed.  Fall back to enumerating block devices and
+ * matching the dedicated partition size.
+ */
+static struct file *tb375fc_blk_open_dev(void)
+{
+	struct class_dev_iter iter;
+	struct device *dev;
+	struct file *file = ERR_PTR(-ENODEV);
+
+	class_dev_iter_init(&iter, &block_class, NULL, NULL);
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct block_device *bdev = dev_to_bdev(dev);
+
+		if (!bdev || bdev_nr_bytes(bdev) != TB375FC_BLK_BYTES)
+			continue;
+		file = bdev_file_open_by_dev(dev->devt, BLK_OPEN_WRITE, NULL, NULL);
+		if (!IS_ERR(file))
+			break;
+	}
+	class_dev_iter_exit(&iter);
+
+	return file;
+}
 
 static void tb375fc_blk_dump_once(void)
 {
@@ -1285,15 +1323,17 @@ static void tb375fc_blk_dump_once(void)
 		tb375fc_blk_file = filp_open(TB375FC_BLK_PATH,
 					     O_WRONLY | O_LARGEFILE, 0);
 		if (IS_ERR(tb375fc_blk_file)) {
-			tb375fc_blk_file = NULL;
-			if (!tb375fc_blk_open_warned) {
-				tb375fc_blk_open_warned = true;
-				pr_info("TB375FC blk log: %s not ready yet\n",
-					TB375FC_BLK_PATH);
+			tb375fc_blk_file = tb375fc_blk_open_dev();
+			if (IS_ERR(tb375fc_blk_file)) {
+				tb375fc_blk_file = NULL;
+				if (!tb375fc_blk_open_warned) {
+					tb375fc_blk_open_warned = true;
+					pr_info("TB375FC blk log: pstore partition not found\n");
+				}
+				return;
 			}
-			return;
 		}
-		pr_info("TB375FC blk log: writing to %s\n", TB375FC_BLK_PATH);
+		pr_info("TB375FC blk log: opened the pstore partition\n");
 	}
 
 	kmsg_dump_rewind(&iter);
@@ -1319,6 +1359,11 @@ static void tb375fc_blk_dump_once(void)
 
 static void tb375fc_blk_worker(struct work_struct *work)
 {
+	/* Take the first backtrace on the first tick, so a short boot still records it. */
+	if (tb375fc_blk_ticks++ % TB375FC_BLK_BT_EVERY == 0) {
+		pr_info("TB375FC blk log: all-CPU backtrace\n");
+		trigger_all_cpu_backtrace();
+	}
 	tb375fc_blk_dump_once();
 	schedule_delayed_work(&tb375fc_blk_work,
 			      msecs_to_jiffies(TB375FC_BLK_PERIOD_MS));
