@@ -42,6 +42,7 @@
 #include <linux/sched/debug.h>
 #include <linux/sched/sysctl.h>
 #include <linux/kstrtox.h>
+#include <linux/panic_notifier.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -1096,16 +1097,46 @@ static void tb375fc_kmsg_init_zones(struct ramoops_context *cxt)
 
 	if (!cxt->dprzs || !cxt->max_dump_cnt)
 		return;
-	prz = cxt->dprzs[0];
 
+	if (cxt->ecc_info.ecc_size) {
+		pr_info("TB375FC kmsg tail: disabled, ECC records are not stock-compatible\n");
+		return;
+	}
+
+	/*
+	 * Two layouts reach this point. With the stock 4 KiB record size the
+	 * dmesg area is split into per-record zones, so the stock slots are
+	 * zones 29 and 30 themselves. With a larger record size slot 0 spans
+	 * both, and the offsets have to be added to the first zone. Keep the
+	 * per-zone form first: there the slots are managed by ramoops, so a
+	 * record write can never cover them.
+	 */
+	if (cxt->max_dump_cnt > TB375FC_KMSG_TAIL_SLOT &&
+	    cxt->record_size == TB375FC_KMSG_SLOT_SIZE) {
+		struct persistent_ram_zone *tail = cxt->dprzs[TB375FC_KMSG_TAIL_SLOT];
+		struct persistent_ram_zone *prev = cxt->dprzs[TB375FC_KMSG_PREV_SLOT];
+
+		if (!tail || !prev || tail->size < TB375FC_KMSG_SLOT_SIZE ||
+		    prev->size < TB375FC_KMSG_SLOT_SIZE) {
+			pr_info("TB375FC kmsg tail: disabled, stock slots are too small\n");
+			return;
+		}
+
+		tb375fc_kmsg_tail = tail->vaddr;
+		tb375fc_kmsg_prev = prev->vaddr;
+
+		pr_info("TB375FC kmsg tail: stock slot %d=0x%llx %d=0x%llx, %zu bytes of log text each\n",
+			TB375FC_KMSG_TAIL_SLOT, (unsigned long long)tail->paddr,
+			TB375FC_KMSG_PREV_SLOT, (unsigned long long)prev->paddr,
+			(size_t)TB375FC_KMSG_TEXT_SIZE);
+		return;
+	}
+
+	prz = cxt->dprzs[0];
 	if (!prz || prz->paddr != cxt->phys_addr ||
 	    prz->size < tail_off + TB375FC_KMSG_SLOT_SIZE) {
 		pr_info("TB375FC kmsg tail: disabled, dmesg zone 0 does not cover stock slots %d and %d\n",
 			TB375FC_KMSG_PREV_SLOT, TB375FC_KMSG_TAIL_SLOT);
-		return;
-	}
-	if (cxt->ecc_info.ecc_size) {
-		pr_info("TB375FC kmsg tail: disabled, ECC records are not stock-compatible\n");
 		return;
 	}
 
@@ -1403,6 +1434,25 @@ static void tb375fc_blk_worker(struct work_struct *work)
 			      msecs_to_jiffies(TB375FC_BLK_PERIOD_MS));
 }
 
+/*
+ * panic() stops the other CPUs before it calls kmsg_dump(), so a workqueue
+ * write is far too late.  Copy the log to the partition here instead, from the
+ * only CPU that is still running.  The file is opened at late_initcall and
+ * reused; opening it from the panic path would be far less safe.
+ */
+static int tb375fc_blk_panic(struct notifier_block *nb, unsigned long event,
+			     void *data)
+{
+	if (tb375fc_blk_file)
+		tb375fc_blk_dump_once();
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block tb375fc_blk_panic_nb = {
+	.notifier_call = tb375fc_blk_panic,
+};
+
 static void __init tb375fc_blk_start(void)
 {
 	if (tb375fc_blk_started)
@@ -1416,6 +1466,16 @@ static void __init tb375fc_blk_start(void)
 
 	INIT_DELAYED_WORK(&tb375fc_blk_work, tb375fc_blk_worker);
 	tb375fc_blk_started = true;
+
+	/*
+	 * Write once immediately: a fault during the remaining initcalls would
+	 * otherwise leave the partition untouched, because the first timer tick
+	 * is a second away and panic() stops the other CPUs first.
+	 */
+	tb375fc_blk_dump_once();
+
+	atomic_notifier_chain_register(&panic_notifier_list,
+				       &tb375fc_blk_panic_nb);
 	schedule_delayed_work(&tb375fc_blk_work, msecs_to_jiffies(1000));
 }
 
@@ -1424,6 +1484,8 @@ static void tb375fc_blk_stop(void)
 	if (!tb375fc_blk_started)
 		return;
 
+	atomic_notifier_chain_unregister(&panic_notifier_list,
+					 &tb375fc_blk_panic_nb);
 	cancel_delayed_work_sync(&tb375fc_blk_work);
 	if (!IS_ERR_OR_NULL(tb375fc_blk_file)) {
 		filp_close(tb375fc_blk_file, NULL);
