@@ -39,6 +39,9 @@
 #include <linux/blkdev.h>
 #include <linux/device/class.h>
 #include <linux/nmi.h>
+#include <linux/sched/debug.h>
+#include <linux/sched/sysctl.h>
+#include <linux/kstrtox.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -1172,6 +1175,24 @@ static bool tb375fc_kmsg_direct_active(void)
 static void __init tb375fc_blk_start(void);
 static void tb375fc_blk_stop(void);
 
+/*
+ * The stock hung task timeout is two minutes, longer than the ~38 s window
+ * the watchdog leaves, so a blocked task never gets reported. Shorten it for
+ * the diagnostic build; the checker then prints the blocked task's stack
+ * before the watchdog resets the board.
+ */
+#ifdef CONFIG_DETECT_HUNG_TASK
+static int __init tb375fc_hung_task_setup(char *str)
+{
+	unsigned long secs;
+
+	if (!kstrtoul(str, 0, &secs))
+		sysctl_hung_task_timeout_secs = secs;
+	return 1;
+}
+__setup("tb375fc.hung_task_timeout=", tb375fc_hung_task_setup);
+#endif
+
 static int __init tb375fc_kmsg_late_init(void)
 {
 	unsigned int cpu;
@@ -1270,6 +1291,14 @@ static void tb375fc_kmsg_stop(void)
  * fresh text even when a backtrace is slow.
  */
 #define TB375FC_BLK_BT_EVERY	5
+/*
+ * A CPU backtrace only shows tasks that are running. first-stage init blocks
+ * in D state, so dump the blocked task stacks too. Use the same slow cadence
+ * as the backtrace: every dump costs several KiB of main log ring, and the
+ * early history is what we need to keep.
+ */
+#define TB375FC_BLK_TASK_EVERY	5
+#define TB375FC_BLK_TASK_FILTER	TASK_UNINTERRUPTIBLE
 
 static struct delayed_work tb375fc_blk_work;
 static struct file *tb375fc_blk_file;
@@ -1363,6 +1392,11 @@ static void tb375fc_blk_worker(struct work_struct *work)
 	if (tb375fc_blk_ticks++ % TB375FC_BLK_BT_EVERY == 0) {
 		pr_info("TB375FC blk log: all-CPU backtrace\n");
 		trigger_all_cpu_backtrace();
+	}
+	/* Stagger the task dump against the backtrace so one tick is not huge. */
+	if (tb375fc_blk_ticks % TB375FC_BLK_TASK_EVERY == TB375FC_BLK_TASK_EVERY / 2) {
+		pr_info("TB375FC blk log: blocked task dump\n");
+		show_state_filter(TB375FC_BLK_TASK_FILTER);
 	}
 	tb375fc_blk_dump_once();
 	schedule_delayed_work(&tb375fc_blk_work,
